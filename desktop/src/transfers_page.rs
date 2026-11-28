@@ -129,7 +129,11 @@ impl Gdirect {
                         String::new()
                     };
                     (
-                        t("下载中", "Downloading").to_owned(),
+                        if job.cfapi {
+                            t("云盘离线中", "Syncing offline").to_owned()
+                        } else {
+                            t("下载中", "Downloading").to_owned()
+                        },
                         ColorRole::PRIMARY,
                         if total > 0 {
                             let connections = job.stats.connections.max(0);
@@ -213,7 +217,11 @@ impl Gdirect {
             };
             rows.push(Row {
                 key: ("download", job.id),
-                kind: Kind::of(&job.file),
+                kind: if job.cfapi {
+                    Kind::from_path(&job.output)
+                } else {
+                    Kind::of(&job.file)
+                },
                 name: job
                     .output
                     .file_name()
@@ -500,6 +508,7 @@ impl Gdirect {
     pub fn set_connections(&mut self, n: u8, window: &mut Window, cx: &mut Context<Self>) {
         let n = n.clamp(1, 16);
         self.settings.connections = n;
+        gdirect::cfapi::set_connections(n);
         self.settings.save(&self.db);
         self.connections
             .update(cx, |slider, cx| slider.set_value(n as f32, window, cx));
@@ -818,7 +827,11 @@ impl Gdirect {
                 let reveal = job.output.clone();
                 rows.push(done_row(
                     ("dl-done", job.id as usize),
-                    Kind::of(&job.file),
+                    if job.cfapi {
+                        Kind::from_path(&job.output)
+                    } else {
+                        Kind::of(&job.file)
+                    },
                     job.output
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
@@ -833,7 +846,11 @@ impl Gdirect {
                         IconButton::new(
                             ("reveal-dl", job.id as usize),
                             Symbol::FOLDER_OPEN,
-                            t("在访达中显示", "Show in Finder"),
+                            if cfg!(windows) {
+                                t("在资源管理器中显示", "Show in Explorer")
+                            } else {
+                                t("在访达中显示", "Show in Finder")
+                            },
                         )
                         .on_click(move |_, _, cx| cx.reveal_path(&reveal))
                         .into_any_element(),

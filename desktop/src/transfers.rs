@@ -53,6 +53,8 @@ pub struct Download {
     pub stats: Stats,
     pub started: Option<Instant>,
     pub cancel: Option<Arc<AtomicBool>>,
+    /// True when driven by a Windows Cloud Files (`cfapi`) mount hydration.
+    pub cfapi: bool,
 }
 
 impl Download {
@@ -217,6 +219,7 @@ impl Queues {
                 stats: Stats::default(),
                 started: None,
                 cancel: None,
+                cfapi: false,
                 file,
             });
             added += 1;
@@ -314,17 +317,90 @@ impl Queues {
 
     /// The account's next queued download, marked running; the caller starts it.
     pub fn next_download(&mut self, account: &str) -> Option<&mut Download> {
-        if self.active_download().is_some() {
+        if self
+            .downloads
+            .iter()
+            .any(|d| !d.cfapi && d.state == State::Running)
+        {
             return None;
         }
         let job = self
             .downloads
             .iter_mut()
-            .find(|d| d.state == State::Queued && d.account == account)?;
+            .find(|d| !d.cfapi && d.state == State::Queued && d.account == account)?;
         job.state = State::Running;
         job.stats = Stats::default();
         job.started = Some(Instant::now());
         Some(job)
+    }
+
+    /// Updates or inserts a live Windows Cloud Files (`cfapi`) mount transfer
+    /// so it renders natively in the Transfers page and navigation badge.
+    pub fn apply_cfapi(&mut self, ev: gdirect::cfapi::TransferEvent, account: &str) {
+        use gdirect::cfapi::TransferState;
+        let job_id = (1u64 << 40) + ev.id;
+        match ev.state {
+            TransferState::Running => {
+                let stats = Stats {
+                    done: ev.done,
+                    total: ev.total,
+                    speed: ev.speed,
+                    connections: ev.connections,
+                };
+                if let Some(job) = self.downloads.iter_mut().find(|d| d.id == job_id) {
+                    job.stats = stats;
+                    job.state = State::Running;
+                } else {
+                    self.downloads.push(Download {
+                        id: job_id,
+                        account: account.to_owned(),
+                        file: File {
+                            id: ev.file_id,
+                            name: ev.name,
+                            size: Some(ev.total.to_string()),
+                            ..File::default()
+                        },
+                        output: ev.path,
+                        export: None,
+                        size: Some(ev.total),
+                        state: State::Running,
+                        stats,
+                        started: Some(Instant::now()),
+                        cancel: Some(ev.cancel),
+                        cfapi: true,
+                    });
+                }
+            }
+            TransferState::Done { full_file } => {
+                if full_file {
+                    let note = tf!(
+                        "{} · 云盘已离线",
+                        "{} · available offline",
+                        format::bytes(ev.total)
+                    );
+                    if let Some(job) = self.downloads.iter_mut().find(|d| d.id == job_id) {
+                        job.stats.done = ev.total;
+                        job.stats.total = ev.total;
+                        job.stats.speed = 0;
+                        job.state = State::Done {
+                            at: Local::now(),
+                            note,
+                        };
+                    }
+                } else {
+                    // Partial range probe/seek finished; remove transient row.
+                    self.downloads.retain(|d| d.id != job_id);
+                }
+            }
+            TransferState::Failed(err) => {
+                if err == "Cancelled" {
+                    self.downloads.retain(|d| d.id != job_id);
+                } else if let Some(job) = self.downloads.iter_mut().find(|d| d.id == job_id) {
+                    job.stats.speed = 0;
+                    job.state = State::Failed(err);
+                }
+            }
+        }
     }
 
     pub fn next_upload(&mut self, account: &str) -> Option<&mut Upload> {

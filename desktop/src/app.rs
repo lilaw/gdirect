@@ -312,7 +312,16 @@ impl Gdirect {
     pub fn new(db_path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let db = Store::open(&db_path).expect("open gdirect's state database");
         let settings = Settings::load(&db);
+        gdirect::cfapi::set_connections(settings.connections);
         let (tx, rx) = mpsc::channel::<Update>();
+        let tx_cf = tx.clone();
+        gdirect::cfapi::set_progress_sink(Some(Arc::new(move |ev| {
+            let _ = tx_cf.send(Box::new(move |this, cx| {
+                let acc = this.account.clone().unwrap_or_default();
+                this.queues.apply_cfapi(ev, &acc);
+                cx.notify();
+            }));
+        })));
         let poll = cx.spawn(async move |this, cx| poll(rx, this, cx).await);
 
         let filter_input = cx
@@ -419,6 +428,7 @@ impl Gdirect {
                 let n = (value.round() as u8).clamp(1, 16);
                 if n != this.settings.connections {
                     this.settings.connections = n;
+                    gdirect::cfapi::set_connections(n);
                     this.settings.save(&this.db);
                     cx.notify();
                 }

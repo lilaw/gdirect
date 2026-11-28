@@ -9,10 +9,73 @@
 
 use std::{
     collections::HashSet,
-    sync::atomic::{AtomicBool, Ordering},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+    },
 };
 
 static THUMBNAILS: AtomicBool = AtomicBool::new(false);
+static CONNECTIONS: AtomicU8 = AtomicU8::new(4);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TransferState {
+    Running,
+    /// Full file finished hydrating (`true`), or a partial range read finished (`false`).
+    Done { full_file: bool },
+    Failed(String),
+}
+
+#[derive(Clone)]
+pub struct TransferEvent {
+    pub id: u64,
+    pub file_id: String,
+    pub path: PathBuf,
+    pub name: String,
+    pub done: u64,
+    pub total: u64,
+    pub speed: u64,
+    pub connections: i32,
+    pub state: TransferState,
+    pub cancel: Arc<AtomicBool>,
+}
+
+type ProgressSink = Arc<dyn Fn(TransferEvent) + Send + Sync>;
+
+fn progress_sink() -> &'static Mutex<Option<ProgressSink>> {
+    static SINK: OnceLock<Mutex<Option<ProgressSink>>> = OnceLock::new();
+    SINK.get_or_init(|| Mutex::new(None))
+}
+
+/// Registers a listener (used by `gdirect-desktop`) to receive real-time
+/// progress updates for all Cloud Files downloads.
+pub fn set_progress_sink(sink: Option<ProgressSink>) {
+    *progress_sink().lock().unwrap() = sink;
+}
+
+#[cfg(windows)]
+pub(crate) fn emit_progress(event: TransferEvent) {
+    let sink = progress_sink().lock().unwrap().clone();
+    if let Some(cb) = sink {
+        cb(event);
+    }
+}
+
+/// Sets the number of parallel HTTP Range streams per Cloud Files download (1..=16).
+pub fn set_connections(n: u8) {
+    CONNECTIONS.store(n.clamp(1, 16), Ordering::Relaxed);
+}
+
+pub fn connections() -> usize {
+    CONNECTIONS.load(Ordering::Relaxed).clamp(1, 16) as usize
+}
+
+#[cfg(windows)]
+pub(crate) fn next_transfer_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Controls whether background shell thumbnail/preview extractors (`dllhost.exe`,
 /// `prevhost.exe`, Windows Search indexers) are allowed to hydrate cloud-only
@@ -101,7 +164,10 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 
 #[cfg(windows)]
 mod win {
-    use super::{rfc3339_to_filetime, set_thumbnails, thumbnails_enabled, unique_windows_name};
+    use super::{
+        TransferEvent, TransferState, connections, emit_progress, next_transfer_id,
+        rfc3339_to_filetime, set_thumbnails, thumbnails_enabled, unique_windows_name,
+    };
     use crate::api::{Api, Query};
     use anyhow::{Context, Result, bail, ensure};
     use std::{
@@ -118,7 +184,7 @@ mod win {
             Arc, Condvar, Mutex, OnceLock,
             atomic::{AtomicBool, Ordering},
         },
-        time::Duration,
+        time::{Duration, Instant},
     };
     use windows::{
         Security::Cryptography::CryptographicBuffer,
@@ -177,7 +243,6 @@ mod win {
     };
 
     const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB (4096-byte aligned for cfapi)
-    const PARALLEL_STREAMS: usize = 4;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const SHCNE_ASSOCCHANGED_I32: i32 = 0x0800_0000;
     const STATUS_SUCCESS: NTSTATUS = 0;
@@ -1022,20 +1087,43 @@ mod win {
         }
     }
 
+    fn pwstr_to_string(ptr: *const u16) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        let mut len = 0usize;
+        while len < 4096 && unsafe { *ptr.add(len) } != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) })
+    }
+
+    fn callback_file_path(info: &CF_CALLBACK_INFO, fallback_id: &str) -> (PathBuf, String) {
+        let vol = pwstr_to_string(info.VolumeDosName);
+        let norm = pwstr_to_string(info.NormalizedPath);
+        let full = if !vol.is_empty() && !norm.is_empty() {
+            PathBuf::from(format!("{vol}{norm}"))
+        } else if !norm.is_empty() {
+            PathBuf::from(norm)
+        } else {
+            PathBuf::from(fallback_id)
+        };
+        let name = full
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fallback_id.to_owned());
+        (full, name)
+    }
+
     fn is_background_thumbnailer(info: &CF_CALLBACK_INFO) -> bool {
         if info.ProcessInfo.is_null() {
             return false;
         }
-        let image_ptr = unsafe { (*info.ProcessInfo).ImagePath };
-        if image_ptr.is_null() {
+        let path = pwstr_to_string(unsafe { (*info.ProcessInfo).ImagePath });
+        if path.is_empty() {
             return false;
         }
-        let mut len = 0usize;
-        while len < 4096 && unsafe { *image_ptr.add(len) } != 0 {
-            len += 1;
-        }
-        let path =
-            String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(image_ptr, len) });
         let exe = path
             .rsplit(['\\', '/'])
             .next()
@@ -1071,29 +1159,55 @@ mod win {
         let ctx = unsafe { &*(info.CallbackContext.cast::<SyncContext>()) };
         let api = ctx.api.clone();
         let file_id = identity_str(info);
+        let (file_path, file_name) = callback_file_path(info, &file_id);
         let file_size = info.FileSize.max(0) as u64;
 
         std::thread::spawn(move || {
-            fetch_data_worker(api, file_id, file_size, start, total_len, ticket);
+            fetch_data_worker(
+                api, file_id, file_path, file_name, file_size, start, total_len, explicit, ticket,
+            );
         });
     }
 
     /// Pipelined multi-connection chunk downloader: fetches up to
-    /// `PARALLEL_STREAMS` 4 MiB chunks concurrently over gdirect's scanned GFE
-    /// route while writing chunks sequentially into `CfExecute`.
+    /// `connections()` 4 MiB chunks concurrently over gdirect's scanned GFE
+    /// route while writing chunks sequentially into `CfExecute` and reporting
+    /// real-time progress to both Explorer and the desktop GUI.
+    #[allow(clippy::too_many_arguments)]
     fn fetch_data_worker(
         api: Api,
         file_id: String,
+        file_path: PathBuf,
+        file_name: String,
         file_size: u64,
         start: u64,
         total_len: u64,
+        explicit: bool,
         ticket: OpTicket,
     ) {
         if total_len == 0 {
             return;
         }
+        let max_streams = connections();
         let chunk_count = total_len.div_ceil(CHUNK_SIZE as u64) as usize;
-        let workers = chunk_count.min(PARALLEL_STREAMS);
+        let workers = chunk_count.min(max_streams);
+        let transfer_id = next_transfer_id();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress_total = file_size.max(start + total_len);
+        let started_at = Instant::now();
+
+        emit_progress(TransferEvent {
+            id: transfer_id,
+            file_id: file_id.clone(),
+            path: file_path.clone(),
+            name: file_name.clone(),
+            done: start,
+            total: progress_total,
+            speed: 0,
+            connections: workers as i32,
+            state: TransferState::Running,
+            cancel: cancel.clone(),
+        });
 
         type QueueState = (usize, BTreeMap<usize, Result<Vec<u8>>>, bool);
         let shared: Arc<(Mutex<QueueState>, Condvar)> =
@@ -1103,15 +1217,22 @@ mod win {
             let shared_w = shared.clone();
             let api_w = api.clone();
             let id_w = file_id.clone();
+            let cancel_w = cancel.clone();
             std::thread::spawn(move || {
                 loop {
+                    if cancel_w.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let idx = {
                         let (lock, cvar) = &*shared_w;
                         let mut state = lock.lock().unwrap();
-                        while !state.2 && state.1.len() >= PARALLEL_STREAMS * 2 {
+                        while !state.2
+                            && !cancel_w.load(Ordering::Relaxed)
+                            && state.1.len() >= max_streams * 2
+                        {
                             state = cvar.wait(state).unwrap();
                         }
-                        if state.2 || state.0 >= chunk_count {
+                        if state.2 || cancel_w.load(Ordering::Relaxed) || state.0 >= chunk_count {
                             return;
                         }
                         let idx = state.0;
@@ -1140,6 +1261,26 @@ mod win {
         for expected_idx in 0..chunk_count {
             let chunk_offset = start + (expected_idx as u64) * (CHUNK_SIZE as u64);
             let remaining = total_len - transferred;
+
+            if cancel.load(Ordering::Relaxed) {
+                let (lock, cvar) = &*shared;
+                lock.lock().unwrap().2 = true;
+                cvar.notify_all();
+                fail_transfer_data(&ticket, chunk_offset as i64, remaining as i64);
+                emit_progress(TransferEvent {
+                    id: transfer_id,
+                    file_id,
+                    path: file_path,
+                    name: file_name,
+                    done: start + transferred,
+                    total: progress_total,
+                    speed: 0,
+                    connections: workers as i32,
+                    state: TransferState::Failed("Cancelled".into()),
+                    cancel,
+                });
+                return;
+            }
 
             let res = {
                 let (lock, cvar) = &*shared;
@@ -1179,30 +1320,86 @@ mod win {
                         let (lock, cvar) = &*shared;
                         lock.lock().unwrap().2 = true;
                         cvar.notify_all();
+                        emit_progress(TransferEvent {
+                            id: transfer_id,
+                            file_id,
+                            path: file_path,
+                            name: file_name,
+                            done: start + transferred,
+                            total: progress_total,
+                            speed: 0,
+                            connections: workers as i32,
+                            state: TransferState::Failed(format!("CFAPI 0x{:08X}", hr as u32)),
+                            cancel,
+                        });
                         return;
                     }
                     transferred += buf.len() as u64;
-                    let progress_total = file_size.max(start + total_len) as i64;
-                    let progress_done = (start + transferred).min(progress_total as u64) as i64;
+                    let progress_done = (start + transferred).min(progress_total);
+                    let elapsed = started_at.elapsed().as_secs_f64();
+                    let speed = if elapsed > 0.05 {
+                        (transferred as f64 / elapsed) as u64
+                    } else {
+                        0
+                    };
                     let _ = unsafe {
                         CfReportProviderProgress(
                             ticket.conn_key,
                             ticket.transfer_key,
-                            progress_total,
-                            progress_done,
+                            progress_total as i64,
+                            progress_done as i64,
                         )
                     };
+                    emit_progress(TransferEvent {
+                        id: transfer_id,
+                        file_id: file_id.clone(),
+                        path: file_path.clone(),
+                        name: file_name.clone(),
+                        done: progress_done,
+                        total: progress_total,
+                        speed,
+                        connections: workers as i32,
+                        state: TransferState::Running,
+                        cancel: cancel.clone(),
+                    });
                 }
                 Err(err) => {
-                    eprintln!("cfapi: download_range({file_id}, {chunk_offset}) failed: {err:#}");
+                    let msg = format!("{err:#}");
+                    eprintln!("cfapi: download_range({file_id}, {chunk_offset}) failed: {msg}");
                     let (lock, cvar) = &*shared;
                     lock.lock().unwrap().2 = true;
                     cvar.notify_all();
                     fail_transfer_data(&ticket, chunk_offset as i64, remaining as i64);
+                    emit_progress(TransferEvent {
+                        id: transfer_id,
+                        file_id,
+                        path: file_path,
+                        name: file_name,
+                        done: start + transferred,
+                        total: progress_total,
+                        speed: 0,
+                        connections: workers as i32,
+                        state: TransferState::Failed(msg),
+                        cancel,
+                    });
                     return;
                 }
             }
         }
+
+        let full_file = explicit || (start == 0 && start + transferred >= progress_total);
+        emit_progress(TransferEvent {
+            id: transfer_id,
+            file_id,
+            path: file_path,
+            name: file_name,
+            done: (start + transferred).min(progress_total),
+            total: progress_total,
+            speed: 0,
+            connections: workers as i32,
+            state: TransferState::Done { full_file },
+            cancel,
+        });
     }
 
     fn fail_transfer_data(ticket: &OpTicket, offset: i64, length: i64) {
