@@ -7,7 +7,23 @@
 //! "Free up space" (dehydrate) menus, backed by gdirect's IP-scanned direct
 //! Google Front End transport.
 
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+static THUMBNAILS: AtomicBool = AtomicBool::new(false);
+
+/// Controls whether background shell thumbnail/preview extractors (`dllhost.exe`,
+/// `prevhost.exe`, Windows Search indexers) are allowed to hydrate cloud-only
+/// placeholders. Takes effect immediately, even while mounted.
+pub fn set_thumbnails(enabled: bool) {
+    THUMBNAILS.store(enabled, Ordering::Relaxed);
+}
+
+pub fn thumbnails_enabled() -> bool {
+    THUMBNAILS.load(Ordering::Relaxed)
+}
 
 /// Replaces characters forbidden in Windows NTFS filenames and trims trailing
 /// dots/spaces that Explorer rejects.
@@ -85,7 +101,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 
 #[cfg(windows)]
 mod win {
-    use super::{rfc3339_to_filetime, unique_windows_name};
+    use super::{rfc3339_to_filetime, set_thumbnails, thumbnails_enabled, unique_windows_name};
     use crate::api::{Api, Query};
     use anyhow::{Context, Result, bail, ensure};
     use std::{
@@ -121,8 +137,8 @@ mod win {
         Foundation::NTSTATUS,
         Storage::{
             CloudFilters::{
-                CF_CALLBACK_INFO, CF_CALLBACK_PARAMETERS, CF_CALLBACK_REGISTRATION,
-                CF_CALLBACK_TYPE_FETCH_DATA, CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS,
+                CF_CALLBACK_FETCH_DATA_FLAG_EXPLICIT_HYDRATION, CF_CALLBACK_INFO,
+                CF_CALLBACK_PARAMETERS, CF_CALLBACK_REGISTRATION, CF_CALLBACK_TYPE_FETCH_DATA, CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS,
                 CF_CALLBACK_TYPE_NONE, CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE,
                 CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION,
                 CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH, CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO,
@@ -342,7 +358,8 @@ mod win {
 
     /// Starts an in-process Windows Cloud Files mount (non-blocking; used by
     /// the desktop GUI).
-    pub fn start_background(api: &Api, path: Option<&Path>) -> Result<PathBuf> {
+    pub fn start_background(api: &Api, path: Option<&Path>, thumbnails: bool) -> Result<PathBuf> {
+        set_thumbnails(thumbnails);
         let account = api.account.clone().context("run gdirect login first")?;
         ensure!(
             !active_mounts().lock().unwrap().contains_key(&account),
@@ -406,7 +423,8 @@ mod win {
 
     /// Mounts Google Drive via Windows Cloud Files API (`cfapi`) in the
     /// foreground until Ctrl-C.
-    pub fn run(api: &Api, path: Option<&Path>) -> Result<()> {
+    pub fn run(api: &Api, path: Option<&Path>, thumbnails: bool) -> Result<()> {
+        set_thumbnails(thumbnails);
         let (root, account, conn_key, ctx) = connect_sync_root(api, path)?;
 
         STOP.store(false, Ordering::SeqCst);
@@ -608,19 +626,55 @@ mod win {
         }
     }
 
+    fn is_background_thumbnailer(info: &CF_CALLBACK_INFO) -> bool {
+        if info.ProcessInfo.is_null() {
+            return false;
+        }
+        let image_ptr = unsafe { (*info.ProcessInfo).ImagePath };
+        if image_ptr.is_null() {
+            return false;
+        }
+        let mut len = 0usize;
+        while len < 4096 && unsafe { *image_ptr.add(len) } != 0 {
+            len += 1;
+        }
+        let path = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(image_ptr, len) });
+        let exe = path
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        matches!(
+            exe.as_str(),
+            "dllhost.exe"
+                | "prevhost.exe"
+                | "searchprotocolhost.exe"
+                | "searchfilterhost.exe"
+                | "searchindexer.exe"
+                | "wmpnetwk.exe"
+        )
+    }
+
     unsafe extern "system" fn on_fetch_data(
         callback_info: *const CF_CALLBACK_INFO,
         callback_params: *const CF_CALLBACK_PARAMETERS,
     ) {
         let info = unsafe { &*callback_info };
         let fetch = unsafe { (*callback_params).Anonymous.FetchData };
+        let start = fetch.RequiredFileOffset.max(0) as u64;
+        let total_len = fetch.RequiredLength.max(0) as u64;
+        let ticket = OpTicket::from_info(info);
+
+        let explicit = (fetch.Flags & CF_CALLBACK_FETCH_DATA_FLAG_EXPLICIT_HYDRATION) != 0;
+        if !explicit && !thumbnails_enabled() && is_background_thumbnailer(info) {
+            fail_transfer_data(&ticket, start as i64, total_len as i64);
+            return;
+        }
+
         let ctx = unsafe { &*(info.CallbackContext.cast::<SyncContext>()) };
         let api = ctx.api.clone();
         let file_id = identity_str(info);
         let file_size = info.FileSize.max(0) as u64;
-        let start = fetch.RequiredFileOffset.max(0) as u64;
-        let total_len = fetch.RequiredLength.max(0) as u64;
-        let ticket = OpTicket::from_info(info);
 
         std::thread::spawn(move || {
             fetch_data_worker(api, file_id, file_size, start, total_len, ticket);

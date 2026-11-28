@@ -950,20 +950,53 @@ impl Gdirect {
                                     .into_any_element()
                             }),
                         ),
-                        ui::setting_row(
-                            "lock",
-                            t("只读", "Read-only"),
-                            Some(t("下次挂载时生效", "Takes effect the next time you mount").into()),
-                            Some(
-                                MaterialSwitch::new("read-only", t("只读挂载", "Read-only mount"))
+                        if cfg!(windows) {
+                            ui::setting_row(
+                                "image",
+                                t("云端缩略图", "Cloud thumbnails"),
+                                Some(
+                                    t(
+                                        "默认关闭：不自动下载未离线文件来生成缩略图（已离线文件仍正常显示缩略图）",
+                                        "Off by default: don’t download online-only files just to render thumbnails",
+                                    )
+                                    .into(),
+                                ),
+                                Some(
+                                    MaterialSwitch::new(
+                                        "thumbnails",
+                                        t("生成云端缩略图", "Generate cloud thumbnails"),
+                                    )
+                                    .checked(s.thumbnails)
+                                    .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                        this.settings.thumbnails = *on;
+                                        gdirect::cfapi::set_thumbnails(*on);
+                                        this.save_settings(cx);
+                                    }))
+                                    .into_any_element(),
+                                ),
+                            )
+                        } else {
+                            ui::setting_row(
+                                "lock",
+                                t("只读", "Read-only"),
+                                Some(
+                                    t("下次挂载时生效", "Takes effect the next time you mount")
+                                        .into(),
+                                ),
+                                Some(
+                                    MaterialSwitch::new(
+                                        "read-only",
+                                        t("只读挂载", "Read-only mount"),
+                                    )
                                     .checked(s.read_only)
                                     .on_change(cx.listener(|this, on: &bool, _, cx| {
                                         this.settings.read_only = *on;
                                         this.save_settings(cx);
                                     }))
                                     .into_any_element(),
-                            ),
-                        ),
+                                ),
+                            )
+                        },
                         if cfg!(windows) {
                             ui::setting_row(
                                 "check_circle",

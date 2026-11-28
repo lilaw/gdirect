@@ -159,6 +159,9 @@ enum Commands {
         /// Stay in the foreground and stop with Ctrl-C (always on Windows)
         #[arg(long)]
         foreground: bool,
+        /// Allow Windows Explorer to download cloud files for thumbnails (default: off)
+        #[arg(long)]
+        thumbnails: bool,
         /// Use rclone + WinFsp instead of Windows native Cloud Files (cfapi)
         #[arg(long)]
         rclone: bool,
@@ -352,6 +355,7 @@ fn run(cli: Cli) -> Result<()> {
             path,
             read_only,
             foreground,
+            thumbnails,
             rclone,
             connections,
             route,
@@ -372,10 +376,10 @@ fn run(cli: Cli) -> Result<()> {
             };
             #[cfg(windows)]
             if !rclone {
-                gdirect::cfapi::run(&api, path.as_deref())?;
+                gdirect::cfapi::run(&api, path.as_deref(), thumbnails)?;
                 return Ok(());
             }
-            let _ = rclone;
+            let _ = (rclone, thumbnails);
             mount::run(
                 &api,
                 path.as_deref(),

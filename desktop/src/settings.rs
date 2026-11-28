@@ -51,6 +51,8 @@ pub struct Settings {
     pub bypass_tun: bool,
     pub mount_path: PathBuf,
     pub read_only: bool,
+    /// Allow Windows Explorer to hydrate cloud placeholders for thumbnails (default: false).
+    pub thumbnails: bool,
     pub theme: Theme,
     pub language: Language,
     pub accent: usize,
@@ -67,6 +69,8 @@ impl Settings {
         let get = |key: &str| db.setting(&format!("{PREFIX}{key}")).ok().flatten();
         let flag = |key: &str, default: bool| get(key).map_or(default, |v| v == "1");
         let home = dirs::home_dir().unwrap_or_default();
+        let thumbnails = flag("thumbnails", false);
+        gdirect::cfapi::set_thumbnails(thumbnails);
         Self {
             download_dir: get("download_dir")
                 .map(PathBuf::from)
@@ -93,6 +97,7 @@ impl Settings {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join("GoogleDrive")),
             read_only: flag("read_only", false),
+            thumbnails,
             theme: match get("theme").as_deref() {
                 Some("light") => Theme::Light,
                 Some("dark") => Theme::Dark,
@@ -140,6 +145,7 @@ impl Settings {
         put("pinned", self.pinned.map(|ip| ip.to_string()));
         put("mount_path", Some(self.mount_path.display().to_string()));
         put("read_only", flag(self.read_only));
+        put("thumbnails", flag(self.thumbnails));
         put(
             "theme",
             Some(

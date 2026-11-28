@@ -401,6 +401,7 @@ impl Gdirect {
         } else {
             let path = self.settings.mount_path.clone();
             let read_only = self.settings.read_only;
+            let thumbnails = self.settings.thumbnails;
             let connections = self.settings.connections;
             let pinned = self.settings.pinned;
             self.background(
@@ -421,11 +422,12 @@ impl Gdirect {
                     #[cfg(windows)]
                     {
                         let _ = (read_only, connections, endpoints);
-                        gdirect::cfapi::start_background(&api, Some(&path))?;
+                        gdirect::cfapi::start_background(&api, Some(&path), thumbnails)?;
                         Ok(())
                     }
                     #[cfg(not(windows))]
                     {
+                        let _ = thumbnails;
                         gdirect::mount::run(&api, Some(&path), read_only, false, connections, endpoints)
                     }
                 },
