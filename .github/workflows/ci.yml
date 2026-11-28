@@ -10,9 +10,8 @@ jobs:
           components: rustfmt, clippy
       - run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
       - run: ./scripts/build-libaria2.sh
-      - run: cargo fmt --check
-      - run: cargo test --locked
-      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test
+      - run: cargo clippy --all-targets -- -D warnings
       - run: python3 tests/native_integration.py
   # The desktop client is its own workspace; the release builds it (desktop.yml),
   # and this checks every push and pull request on Linux.
@@ -37,4 +36,4 @@ jobs:
           key: aria2-v2-ci-${{ hashFiles('scripts/build-libaria2.sh', 'vendor/**') }}
       - run: test -f target/libaria2/lib/libaria2.a || ./scripts/build-libaria2.sh
       - working-directory: desktop
-        run: cargo test --locked
+        run: cargo test

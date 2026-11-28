@@ -1,9 +1,11 @@
 //! Windows Cloud Files API (`cfapi`) mount backend for Google Drive.
 //!
-//! Registers a local NTFS directory as a Windows Cloud Sync Root so File
-//! Explorer shows Drive files as 0-byte placeholders with native right-click
-//! "Always keep on this device" (offline pin) and "Free up space" (dehydrate)
-//! actions, backed by gdirect's IP-scanned direct Google Front End transport.
+//! Registers a local NTFS directory with both the Windows Shell
+//! (`StorageProviderSyncRootManager`) and the Cloud Filter driver (`cldapi`) so
+//! File Explorer shows Drive files as 0-byte placeholders in the navigation
+//! pane with native right-click "Always keep on this device" (offline pin) and
+//! "Free up space" (dehydrate) menus, backed by gdirect's IP-scanned direct
+//! Google Front End transport.
 
 use std::collections::HashSet;
 
@@ -47,7 +49,6 @@ pub fn unique_windows_name(raw_name: &str, file_id: &str, seen: &mut HashSet<Str
 /// Parses an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS...Z`) into a Windows
 /// FILETIME (100-nanosecond intervals since 1601-01-01T00:00:00Z).
 pub fn rfc3339_to_filetime(ts: &str) -> i64 {
-    // Expected prefix: "YYYY-MM-DDTHH:MM:SS"
     let bytes = ts.as_bytes();
     if bytes.len() < 19 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T' {
         return 0;
@@ -85,7 +86,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 #[cfg(windows)]
 mod win {
     use super::{rfc3339_to_filetime, unique_windows_name};
-    use crate::api::Api;
+    use crate::api::{Api, Query};
     use anyhow::{Context, Result, bail, ensure};
     use std::{
         collections::{HashMap, HashSet},
@@ -93,60 +94,58 @@ mod win {
         fs,
         io::Read,
         mem::{offset_of, size_of},
-        os::windows::ffi::OsStrExt,
+        os::windows::{ffi::OsStrExt, process::CommandExt},
         path::{Path, PathBuf},
+        process::Command,
         ptr,
         sync::{
-            Mutex, OnceLock,
+            Arc, Mutex, OnceLock,
             atomic::{AtomicBool, Ordering},
         },
         time::Duration,
     };
-    use windows_sys::{
-        Win32::{
-            Foundation::NTSTATUS,
-            Storage::{
-                CloudFilters::{
-                    CF_CALLBACK_INFO, CF_CALLBACK_PARAMETERS, CF_CALLBACK_REGISTRATION,
-                    CF_CALLBACK_TYPE_FETCH_DATA, CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS,
-                    CF_CALLBACK_TYPE_NONE, CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE,
-                    CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH, CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO,
-                    CF_CONNECTION_KEY, CF_FS_METADATA, CF_HARDLINK_POLICY_NONE,
-                    CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_FULL,
-                    CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED,
-                    CF_HYDRATION_POLICY_MODIFIER_STREAMING_ALLOWED, CF_INSYNC_POLICY_NONE,
-                    CF_OPERATION_ACK_DEHYDRATE_FLAG_NONE, CF_OPERATION_INFO,
-                    CF_OPERATION_PARAMETERS, CF_OPERATION_PARAMETERS_0,
-                    CF_OPERATION_PARAMETERS_0_0, CF_OPERATION_PARAMETERS_0_4,
-                    CF_OPERATION_PARAMETERS_0_5, CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
-                    CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_NONE, CF_OPERATION_TYPE_ACK_DEHYDRATE,
-                    CF_OPERATION_TYPE_TRANSFER_DATA, CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS,
-                    CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC, CF_PLACEHOLDER_CREATE_INFO,
-                    CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT, CF_POPULATION_POLICY,
-                    CF_POPULATION_POLICY_FULL, CF_POPULATION_POLICY_MODIFIER_NONE,
-                    CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT, CF_REGISTER_FLAG_UPDATE,
-                    CF_SYNC_POLICIES, CF_SYNC_REGISTRATION, CfConnectSyncRoot,
-                    CfDisconnectSyncRoot, CfExecute, CfRegisterSyncRoot, CfReportProviderProgress,
-                    CfUnregisterSyncRoot,
-                },
-                FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO},
+    use windows::{
+        Security::Cryptography::CryptographicBuffer,
+        Storage::{
+            Provider::{
+                StorageProviderHardlinkPolicy, StorageProviderHydrationPolicy,
+                StorageProviderHydrationPolicyModifier, StorageProviderInSyncPolicy,
+                StorageProviderPopulationPolicy, StorageProviderProtectionMode,
+                StorageProviderSyncRootInfo, StorageProviderSyncRootManager,
             },
-            System::Console::SetConsoleCtrlHandler,
+            StorageFolder,
         },
-        core::GUID,
+        core::HSTRING,
+    };
+    use windows_sys::Win32::{
+        Foundation::NTSTATUS,
+        Storage::{
+            CloudFilters::{
+                CF_CALLBACK_INFO, CF_CALLBACK_PARAMETERS, CF_CALLBACK_REGISTRATION,
+                CF_CALLBACK_TYPE_FETCH_DATA, CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS,
+                CF_CALLBACK_TYPE_NONE, CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE,
+                CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION,
+                CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH, CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO,
+                CF_CONNECTION_KEY, CF_FS_METADATA, CF_OPERATION_ACK_DEHYDRATE_FLAG_NONE,
+                CF_OPERATION_INFO, CF_OPERATION_PARAMETERS, CF_OPERATION_PARAMETERS_0,
+                CF_OPERATION_PARAMETERS_0_0, CF_OPERATION_PARAMETERS_0_4,
+                CF_OPERATION_PARAMETERS_0_5, CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
+                CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION,
+                CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_NONE, CF_OPERATION_TYPE_ACK_DEHYDRATE,
+                CF_OPERATION_TYPE_TRANSFER_DATA, CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS,
+                CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC, CF_PLACEHOLDER_CREATE_INFO,
+                CfConnectSyncRoot, CfDisconnectSyncRoot, CfExecute, CfReportProviderProgress,
+                CfUnregisterSyncRoot,
+            },
+            FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO},
+        },
+        System::{Console::SetConsoleCtrlHandler, CorrelationVector::CORRELATION_VECTOR},
     };
 
     const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB (4096-byte aligned for cfapi)
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const STATUS_SUCCESS: NTSTATUS = 0;
     const STATUS_UNSUCCESSFUL: NTSTATUS = -1073741823; // 0xC0000001
-
-    // Fixed provider GUID for gdirect CFAPI sync roots.
-    const PROVIDER_GUID: GUID = GUID {
-        data1: 0x6d3b_9e42,
-        data2: 0x4f1a,
-        data3: 0x4c88,
-        data4: [0xb2, 0xd7, 0x9a, 0x5c, 0x7e, 0x14, 0x30, 0x81],
-    };
 
     static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -154,10 +153,48 @@ mod win {
         api: Api,
     }
 
+    /// Value-copied callback ticket so `CfExecute` can run asynchronously on a
+    /// worker thread without blocking `cldapi.dll`'s callback dispatcher.
+    #[derive(Clone, Copy)]
+    struct OpTicket {
+        conn_key: CF_CONNECTION_KEY,
+        transfer_key: i64,
+        request_key: i64,
+        cv: Option<CORRELATION_VECTOR>,
+    }
+
+    impl OpTicket {
+        fn from_info(info: &CF_CALLBACK_INFO) -> Self {
+            let cv = if info.CorrelationVector.is_null() {
+                None
+            } else {
+                Some(unsafe { *info.CorrelationVector })
+            };
+            Self {
+                conn_key: info.ConnectionKey,
+                transfer_key: info.TransferKey,
+                request_key: info.RequestKey,
+                cv,
+            }
+        }
+
+        fn op_info(&self, op_type: i32) -> CF_OPERATION_INFO {
+            CF_OPERATION_INFO {
+                StructSize: size_of::<CF_OPERATION_INFO>() as u32,
+                Type: op_type,
+                ConnectionKey: self.conn_key,
+                TransferKey: self.transfer_key,
+                CorrelationVector: self.cv.as_ref().map_or(ptr::null(), ptr::from_ref),
+                SyncStatus: ptr::null(),
+                RequestKey: self.request_key,
+            }
+        }
+    }
+
     struct ActiveMount {
         path: PathBuf,
         conn_key: CF_CONNECTION_KEY,
-        ctx_ptr: usize,
+        ctx: Arc<SyncContext>,
     }
 
     fn active_mounts() -> &'static Mutex<HashMap<String, ActiveMount>> {
@@ -165,10 +202,93 @@ mod win {
         ACTIVE.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
+    fn current_user_sid() -> Result<String> {
+        let out = Command::new("whoami.exe")
+            .args(["/user", "/fo", "csv", "/nh"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .context("failed to query Windows user SID via whoami.exe")?;
+        ensure!(out.status.success(), "whoami.exe failed");
+        let line = String::from_utf8_lossy(&out.stdout);
+        let sid = line
+            .trim()
+            .rsplit_once(',')
+            .map(|(_, s)| s.trim().trim_matches('"'))
+            .filter(|s| s.starts_with("S-1-"))
+            .context("could not parse Windows SID from whoami output")?;
+        Ok(sid.to_owned())
+    }
+
+    fn sync_root_id(sid: &str, account: &str) -> String {
+        let safe_acc: String = account
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        format!("gdirect!{sid}!{safe_acc}")
+    }
+
+    /// Registers the directory with the Windows Shell (`SyncRootManager`) so
+    /// Explorer shows cloud status icons and right-click "Always keep on this
+    /// device" / "Free up space" menu items.
+    fn register_shell_sync_root(root: &Path, account: &str) -> Result<()> {
+        let root_h = HSTRING::from(root.as_os_str());
+        let folder = StorageFolder::GetFolderFromPathAsync(&root_h)
+            .context("StorageFolder::GetFolderFromPathAsync")?
+            .get()
+            .with_context(|| format!("cannot open StorageFolder for {}", root.display()))?;
+
+        // Upgrade path: if an older gdirect build registered `root` via raw
+        // `CfRegisterSyncRoot` without a Shell SyncRoot entry, clean that raw
+        // reparse tag first so `StorageProviderSyncRootManager::Register` succeeds.
+        if StorageProviderSyncRootManager::GetSyncRootInformationForFolder(&folder).is_err() {
+            let root_w = to_wide(root.as_os_str());
+            let _ = unsafe { CfUnregisterSyncRoot(root_w.as_ptr()) };
+        }
+
+        let sid = current_user_sid()?;
+        let id = sync_root_id(&sid, account);
+        let info = StorageProviderSyncRootInfo::new()?;
+        info.SetId(&HSTRING::from(&id))?;
+        info.SetPath(&folder)?;
+        info.SetDisplayNameResource(&HSTRING::from(format!("Google Drive ({account})")))?;
+        info.SetIconResource(&HSTRING::from("%SystemRoot%\\system32\\imageres.dll,-1043"))?;
+        info.SetVersion(&HSTRING::from(env!("CARGO_PKG_VERSION")))?;
+        // Progressive hydration prevents Explorer thumbnail/metadata reads from
+        // downloading multi-GB files completely, while AllowPinning=true lets
+        // "Always keep on this device" hydrate 100% of pinned files.
+        info.SetHydrationPolicy(StorageProviderHydrationPolicy::Progressive)?;
+        info.SetHydrationPolicyModifier(
+            StorageProviderHydrationPolicyModifier::StreamingAllowed
+                | StorageProviderHydrationPolicyModifier::AutoDehydrationAllowed,
+        )?;
+        info.SetPopulationPolicy(StorageProviderPopulationPolicy::Full)?;
+        info.SetInSyncPolicy(StorageProviderInSyncPolicy::PreserveInsyncForSyncEngine)?;
+        info.SetHardlinkPolicy(StorageProviderHardlinkPolicy::None)?;
+        info.SetProtectionMode(StorageProviderProtectionMode::Personal)?;
+        info.SetAllowPinning(true)?;
+        info.SetShowSiblingsAsGroup(false)?;
+        let context_buf = CryptographicBuffer::CreateFromByteArray(account.as_bytes())?;
+        info.SetContext(&context_buf)?;
+
+        StorageProviderSyncRootManager::Register(&info).with_context(|| {
+            format!(
+                "StorageProviderSyncRootManager::Register failed for {}",
+                root.display()
+            )
+        })?;
+        Ok(())
+    }
+
     fn connect_sync_root(
         api: &Api,
         path: Option<&Path>,
-    ) -> Result<(PathBuf, String, CF_CONNECTION_KEY, *mut SyncContext)> {
+    ) -> Result<(PathBuf, String, CF_CONNECTION_KEY, Arc<SyncContext>)> {
         let account = api.account.clone().context("run gdirect login first")?;
         // Fail fast if saved login is expired/broken.
         api.token()?;
@@ -180,51 +300,11 @@ mod win {
         fs::create_dir_all(&root)
             .with_context(|| format!("cannot create sync root directory {}", root.display()))?;
         let root = std::path::absolute(&root)?;
+
+        register_shell_sync_root(&root, &account)?;
+
         let root_w = to_wide(root.as_os_str());
-        let provider_name = to_wide(OsStr::new("gdirect"));
-        let provider_version = to_wide(OsStr::new(env!("CARGO_PKG_VERSION")));
-        let root_identity = b"root";
-
-        let registration = CF_SYNC_REGISTRATION {
-            StructSize: size_of::<CF_SYNC_REGISTRATION>() as u32,
-            ProviderName: provider_name.as_ptr(),
-            ProviderVersion: provider_version.as_ptr(),
-            SyncRootIdentity: account.as_ptr().cast(),
-            SyncRootIdentityLength: account.len() as u32,
-            FileIdentity: root_identity.as_ptr().cast(),
-            FileIdentityLength: root_identity.len() as u32,
-            ProviderId: PROVIDER_GUID,
-        };
-        let policies = CF_SYNC_POLICIES {
-            StructSize: size_of::<CF_SYNC_POLICIES>() as u32,
-            Hydration: CF_HYDRATION_POLICY {
-                Primary: CF_HYDRATION_POLICY_FULL,
-                Modifier: CF_HYDRATION_POLICY_MODIFIER_STREAMING_ALLOWED
-                    | CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED,
-            },
-            Population: CF_POPULATION_POLICY {
-                Primary: CF_POPULATION_POLICY_FULL,
-                Modifier: CF_POPULATION_POLICY_MODIFIER_NONE,
-            },
-            InSync: CF_INSYNC_POLICY_NONE,
-            HardLink: CF_HARDLINK_POLICY_NONE,
-            PlaceholderManagement: CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT,
-        };
-
-        let hr = unsafe {
-            CfRegisterSyncRoot(
-                root_w.as_ptr(),
-                &registration,
-                &policies,
-                CF_REGISTER_FLAG_UPDATE | CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT,
-            )
-        };
-        check_hr(
-            hr,
-            "CfRegisterSyncRoot (ensure the mount directory is on an NTFS volume)",
-        )?;
-
-        let ctx = Box::into_raw(Box::new(SyncContext { api: api.clone() }));
+        let ctx = Arc::new(SyncContext { api: api.clone() });
         let callbacks = [
             CF_CALLBACK_REGISTRATION {
                 Type: CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS,
@@ -249,15 +329,14 @@ mod win {
             CfConnectSyncRoot(
                 root_w.as_ptr(),
                 callbacks.as_ptr(),
-                ctx.cast(),
-                CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO | CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH,
+                Arc::as_ptr(&ctx).cast(),
+                CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO
+                    | CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH
+                    | CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION,
                 &mut conn_key,
             )
         };
-        if hr < 0 {
-            unsafe { drop(Box::from_raw(ctx)) };
-            check_hr(hr, "CfConnectSyncRoot")?;
-        }
+        check_hr(hr, "CfConnectSyncRoot")?;
         Ok((root, account, conn_key, ctx))
     }
 
@@ -275,7 +354,7 @@ mod win {
             ActiveMount {
                 path: root.clone(),
                 conn_key,
-                ctx_ptr: ctx as usize,
+                ctx,
             },
         );
         Ok(root)
@@ -290,7 +369,7 @@ mod win {
             .remove(account)
             .with_context(|| format!("{account} is not mounted"))?;
         let _ = unsafe { CfDisconnectSyncRoot(active.conn_key) };
-        unsafe { drop(Box::from_raw(active.ctx_ptr as *mut SyncContext)) };
+        drop(active.ctx);
         Ok(())
     }
 
@@ -348,11 +427,12 @@ mod win {
 
         eprintln!("Disconnecting Cloud Files sync root...");
         let _ = unsafe { CfDisconnectSyncRoot(conn_key) };
-        unsafe { drop(Box::from_raw(ctx)) };
+        drop(ctx);
         Ok(())
     }
 
-    /// Unregisters a Windows Cloud Files sync root directory.
+    /// Unregisters a Windows Cloud Files sync root directory from both Explorer
+    /// (`StorageProviderSyncRootManager`) and the Cloud Filter driver.
     pub fn unregister(path: Option<&Path>) -> Result<()> {
         let root = path
             .map(Path::to_path_buf)
@@ -360,6 +440,18 @@ mod win {
             .unwrap_or_else(default_mount)?;
         ensure!(root.exists(), "sync root {} does not exist", root.display());
         let root = std::path::absolute(&root)?;
+
+        let root_h = HSTRING::from(root.as_os_str());
+        if let Ok(folder) = StorageFolder::GetFolderFromPathAsync(&root_h).and_then(|op| op.get())
+            && let Ok(info) =
+                StorageProviderSyncRootManager::GetSyncRootInformationForFolder(&folder)
+            && let Ok(id) = info.Id()
+        {
+            StorageProviderSyncRootManager::Unregister(&id)?;
+            println!("Unregistered Cloud Files sync root: {}", root.display());
+            return Ok(());
+        }
+
         let root_w = to_wide(root.as_os_str());
         let hr = unsafe { CfUnregisterSyncRoot(root_w.as_ptr()) };
         check_hr(hr, "CfUnregisterSyncRoot")?;
@@ -380,38 +472,33 @@ mod win {
         String::from_utf8_lossy(slice).into_owned()
     }
 
-    fn op_info(info: &CF_CALLBACK_INFO, op_type: i32) -> CF_OPERATION_INFO {
-        CF_OPERATION_INFO {
-            StructSize: size_of::<CF_OPERATION_INFO>() as u32,
-            Type: op_type,
-            ConnectionKey: info.ConnectionKey,
-            TransferKey: info.TransferKey,
-            CorrelationVector: info.CorrelationVector,
-            SyncStatus: ptr::null(),
-            RequestKey: info.RequestKey,
-        }
-    }
-
     unsafe extern "system" fn on_fetch_placeholders(
         callback_info: *const CF_CALLBACK_INFO,
         _callback_params: *const CF_CALLBACK_PARAMETERS,
     ) {
         let info = unsafe { &*callback_info };
         let ctx = unsafe { &*(info.CallbackContext.cast::<SyncContext>()) };
+        let api = ctx.api.clone();
         let folder_id = identity_str(info);
+        let ticket = OpTicket::from_info(info);
 
-        match ctx.api.list(&folder_id) {
+        // Return immediately from cldapi's callback thread; execute network I/O
+        // and CfExecute asynchronously on a worker thread.
+        std::thread::spawn(move || {
+            fetch_placeholders_worker(api, folder_id, ticket);
+        });
+    }
+
+    fn fetch_placeholders_worker(api: Api, folder_id: String, ticket: OpTicket) {
+        match api.query_all(&Query::folder(&folder_id, None)) {
             Ok(files) => {
                 let mut seen = HashSet::new();
-                // Keep owned buffers alive until CfExecute returns.
                 let mut names: Vec<Vec<u16>> = Vec::new();
                 let mut ids: Vec<Vec<u8>> = Vec::new();
                 let mut metas: Vec<CF_FS_METADATA> = Vec::new();
 
                 for f in files {
                     let is_dir = f.folder();
-                    // Skip Google Workspace virtual docs (Docs/Sheets/Slides) that have
-                    // no fixed byte size.
                     if !is_dir && f.workspace() {
                         continue;
                     }
@@ -465,14 +552,19 @@ mod win {
                     .collect();
 
                 let count = placeholders.len() as u32;
-                let op = op_info(info, CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS);
+                let op = ticket.op_info(CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS);
+                // CRITICAL: DISABLE_ON_DEMAND_POPULATION marks this directory as
+                // completely populated so Explorer does not re-trigger
+                // FETCH_PLACEHOLDERS on every subsequent directory query.
+                let pop_flags =
+                    CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION;
                 let mut params = CF_OPERATION_PARAMETERS {
                     ParamSize: (offset_of!(CF_OPERATION_PARAMETERS, Anonymous)
                         + size_of::<CF_OPERATION_PARAMETERS_0_4>())
                         as u32,
                     Anonymous: CF_OPERATION_PARAMETERS_0 {
                         TransferPlaceholders: CF_OPERATION_PARAMETERS_0_4 {
-                            Flags: CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_NONE,
+                            Flags: pop_flags,
                             CompletionStatus: STATUS_SUCCESS,
                             PlaceholderTotalCount: count as i64,
                             PlaceholderArray: if count == 0 {
@@ -494,8 +586,8 @@ mod win {
                 }
             }
             Err(err) => {
-                eprintln!("cfapi: list({folder_id}) failed: {err:#}");
-                let op = op_info(info, CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS);
+                eprintln!("cfapi: query_all({folder_id}) failed: {err:#}");
+                let op = ticket.op_info(CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS);
                 let mut params = CF_OPERATION_PARAMETERS {
                     ParamSize: (offset_of!(CF_OPERATION_PARAMETERS, Anonymous)
                         + size_of::<CF_OPERATION_PARAMETERS_0_4>())
@@ -523,10 +615,26 @@ mod win {
         let info = unsafe { &*callback_info };
         let fetch = unsafe { (*callback_params).Anonymous.FetchData };
         let ctx = unsafe { &*(info.CallbackContext.cast::<SyncContext>()) };
+        let api = ctx.api.clone();
         let file_id = identity_str(info);
-
+        let file_size = info.FileSize.max(0) as u64;
         let start = fetch.RequiredFileOffset.max(0) as u64;
         let total_len = fetch.RequiredLength.max(0) as u64;
+        let ticket = OpTicket::from_info(info);
+
+        std::thread::spawn(move || {
+            fetch_data_worker(api, file_id, file_size, start, total_len, ticket);
+        });
+    }
+
+    fn fetch_data_worker(
+        api: Api,
+        file_id: String,
+        file_size: u64,
+        start: u64,
+        total_len: u64,
+        ticket: OpTicket,
+    ) {
         let mut transferred: u64 = 0;
 
         while transferred < total_len {
@@ -535,7 +643,7 @@ mod win {
             let chunk_offset = start + transferred;
 
             let result = (|| -> Result<Vec<u8>> {
-                let mut resp = ctx.api.download_range(&file_id, chunk_offset, chunk_len)?;
+                let mut resp = api.download_range(&file_id, chunk_offset, chunk_len)?;
                 let mut buf = Vec::with_capacity(chunk_len as usize);
                 resp.read_to_end(&mut buf)?;
                 Ok(buf)
@@ -544,7 +652,7 @@ mod win {
             match result {
                 Ok(buf) if !buf.is_empty() => {
                     let actual_len = buf.len() as i64;
-                    let op = op_info(info, CF_OPERATION_TYPE_TRANSFER_DATA);
+                    let op = ticket.op_info(CF_OPERATION_TYPE_TRANSFER_DATA);
                     let mut params = CF_OPERATION_PARAMETERS {
                         ParamSize: (offset_of!(CF_OPERATION_PARAMETERS, Anonymous)
                             + size_of::<CF_OPERATION_PARAMETERS_0_0>())
@@ -568,31 +676,33 @@ mod win {
                         return;
                     }
                     transferred += buf.len() as u64;
+                    let progress_total = file_size.max(start + total_len) as i64;
+                    let progress_done = (start + transferred).min(progress_total as u64) as i64;
                     let _ = unsafe {
                         CfReportProviderProgress(
-                            info.ConnectionKey,
-                            info.TransferKey,
-                            total_len as i64,
-                            transferred as i64,
+                            ticket.conn_key,
+                            ticket.transfer_key,
+                            progress_total,
+                            progress_done,
                         )
                     };
                 }
                 Ok(_) => {
                     eprintln!("cfapi: empty response for {file_id} at {chunk_offset}");
-                    fail_transfer_data(info, chunk_offset as i64, remaining as i64);
+                    fail_transfer_data(&ticket, chunk_offset as i64, remaining as i64);
                     return;
                 }
                 Err(err) => {
                     eprintln!("cfapi: download_range({file_id}, {chunk_offset}) failed: {err:#}");
-                    fail_transfer_data(info, chunk_offset as i64, remaining as i64);
+                    fail_transfer_data(&ticket, chunk_offset as i64, remaining as i64);
                     return;
                 }
             }
         }
     }
 
-    fn fail_transfer_data(info: &CF_CALLBACK_INFO, offset: i64, length: i64) {
-        let op = op_info(info, CF_OPERATION_TYPE_TRANSFER_DATA);
+    fn fail_transfer_data(ticket: &OpTicket, offset: i64, length: i64) {
+        let op = ticket.op_info(CF_OPERATION_TYPE_TRANSFER_DATA);
         let mut params = CF_OPERATION_PARAMETERS {
             ParamSize: (offset_of!(CF_OPERATION_PARAMETERS, Anonymous)
                 + size_of::<CF_OPERATION_PARAMETERS_0_0>()) as u32,
@@ -614,7 +724,8 @@ mod win {
         _callback_params: *const CF_CALLBACK_PARAMETERS,
     ) {
         let info = unsafe { &*callback_info };
-        let op = op_info(info, CF_OPERATION_TYPE_ACK_DEHYDRATE);
+        let ticket = OpTicket::from_info(info);
+        let op = ticket.op_info(CF_OPERATION_TYPE_ACK_DEHYDRATE);
         let mut params = CF_OPERATION_PARAMETERS {
             ParamSize: (offset_of!(CF_OPERATION_PARAMETERS, Anonymous)
                 + size_of::<CF_OPERATION_PARAMETERS_0_5>()) as u32,
@@ -645,7 +756,10 @@ mod tests {
         assert_eq!(sanitize_windows_name(".."), "untitled");
 
         let mut seen = HashSet::new();
-        assert_eq!(unique_windows_name("Doc.pdf", "1234567890", &mut seen), "Doc.pdf");
+        assert_eq!(
+            unique_windows_name("Doc.pdf", "1234567890", &mut seen),
+            "Doc.pdf"
+        );
         assert_eq!(
             unique_windows_name("doc.pdf", "abcdef9999", &mut seen),
             "doc (abcdef).pdf"
@@ -654,8 +768,10 @@ mod tests {
 
     #[test]
     fn converts_rfc3339_to_windows_filetime() {
-        // 1970-01-01T00:00:00Z == 116444736000000000 in Windows FILETIME.
-        assert_eq!(rfc3339_to_filetime("1970-01-01T00:00:00Z"), 116_444_736_000_000_000);
+        assert_eq!(
+            rfc3339_to_filetime("1970-01-01T00:00:00Z"),
+            116_444_736_000_000_000
+        );
         assert_eq!(rfc3339_to_filetime("not-a-date"), 0);
     }
 }
