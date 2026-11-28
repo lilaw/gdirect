@@ -1295,6 +1295,7 @@ impl Gdirect {
                 stats: Default::default(),
                 started: None,
                 cancel: None,
+                cfapi: false,
             };
             let tx = self.sender();
             let (progress_tx, progress_rx) = mpsc::channel();
