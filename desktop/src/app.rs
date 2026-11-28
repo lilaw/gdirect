@@ -618,13 +618,22 @@ impl Gdirect {
         self.accounts = self.db.accounts().unwrap_or_default();
         self.account = self.db.default_account().ok().flatten();
         self.oauth_client = gdirect::auth::saved_client(&self.db, None).ok().flatten();
-        self.mount = self.account.as_ref().and_then(|account| {
-            let raw = self.db.setting(&Store::mount_key(account)).ok().flatten()?;
-            let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
-            Some(MountInfo {
-                path: PathBuf::from(value["path"].as_str()?),
-            })
-        });
+        #[cfg(windows)]
+        {
+            self.mount = self.account.as_ref().and_then(|account| {
+                gdirect::cfapi::active_path(account).map(|path| MountInfo { path })
+            });
+        }
+        #[cfg(not(windows))]
+        {
+            self.mount = self.account.as_ref().and_then(|account| {
+                let raw = self.db.setting(&Store::mount_key(account)).ok().flatten()?;
+                let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+                Some(MountInfo {
+                    path: PathBuf::from(value["path"].as_str()?),
+                })
+            });
+        }
     }
 
     pub fn reload_endpoints(&mut self) {

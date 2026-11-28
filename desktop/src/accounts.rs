@@ -313,13 +313,21 @@ impl Gdirect {
     }
 
     pub fn logout(&mut self, account: String, cx: &mut Context<Self>) {
-        if self
-            .db
-            .setting(&Store::mount_key(&account))
-            .ok()
-            .flatten()
-            .is_some()
-        {
+        let has_mount = {
+            #[cfg(windows)]
+            {
+                gdirect::cfapi::active_path(&account).is_some()
+            }
+            #[cfg(not(windows))]
+            {
+                self.db
+                    .setting(&Store::mount_key(&account))
+                    .ok()
+                    .flatten()
+                    .is_some()
+            }
+        };
+        if has_mount {
             self.say(
                 tf!(
                     "{account} 有后台挂载，请先卸载",
@@ -357,18 +365,33 @@ impl Gdirect {
         if self.mount.is_some() {
             self.background(
                 move || -> anyhow::Result<()> {
-                    let db = Store::open(&db_path)?;
-                    gdirect::mount::unmount(&db, Some(&account))
+                    #[cfg(windows)]
+                    {
+                        let _ = db_path;
+                        gdirect::cfapi::stop_background(&account)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let db = Store::open(&db_path)?;
+                        gdirect::mount::unmount(&db, Some(&account))
+                    }
                 },
                 |this, result, cx| {
                     this.mount_busy = false;
                     this.reload_accounts();
                     match result {
                         Ok(()) => this.say(
-                            t(
-                                "已卸载，缓存中的写入会保留到下次挂载",
-                                "Unmounted. Cached writes are kept until the next mount.",
-                            ),
+                            if cfg!(windows) {
+                                t(
+                                    "已断开挂载，已设为离线的文件仍保留在本地",
+                                    "Unmounted. Offline-pinned files remain on disk.",
+                                )
+                            } else {
+                                t(
+                                    "已卸载，缓存中的写入会保留到下次挂载",
+                                    "Unmounted. Cached writes are kept until the next mount.",
+                                )
+                            },
                             cx,
                         ),
                         Err(e) => this.say(tf!("卸载失败：{e:#}", "Couldn’t unmount: {e:#}"), cx),
@@ -383,7 +406,7 @@ impl Gdirect {
             self.background(
                 move || -> anyhow::Result<()> {
                     let db = Store::open(&db_path)?;
-                    // rclone reaches Google through the verified endpoints; with
+                    // Reaches Google through the verified endpoints; with
                     // none, it falls back to the system network.
                     let (api, endpoints) = match gdirect::route::resolve(&db, pinned, None) {
                         Ok(direct) => (
@@ -395,17 +418,33 @@ impl Gdirect {
                             Vec::new(),
                         ),
                     };
-                    gdirect::mount::run(&api, Some(&path), read_only, false, connections, endpoints)
+                    #[cfg(windows)]
+                    {
+                        let _ = (read_only, connections, endpoints);
+                        gdirect::cfapi::start_background(&api, Some(&path))?;
+                        Ok(())
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        gdirect::mount::run(&api, Some(&path), read_only, false, connections, endpoints)
+                    }
                 },
                 |this, result, cx| {
                     this.mount_busy = false;
                     this.reload_accounts();
                     match result {
                         Ok(()) => this.say(
-                            t(
-                                "已挂载，可以在访达中打开",
-                                "Mounted. You can open it in Finder.",
-                            ),
+                            if cfg!(windows) {
+                                t(
+                                    "已挂载，可在资源管理器中打开（右键可「始终保留在此设备上」）",
+                                    "Mounted. Open in Explorer (right-click for Always keep on this device).",
+                                )
+                            } else {
+                                t(
+                                    "已挂载，可以在访达中打开",
+                                    "Mounted. You can open it in Finder.",
+                                )
+                            },
                             cx,
                         ),
                         Err(e) => this.say(tf!("挂载失败：{e:#}", "Couldn’t mount: {e:#}"), cx),

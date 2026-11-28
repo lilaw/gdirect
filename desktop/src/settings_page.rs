@@ -811,9 +811,9 @@ impl Gdirect {
     fn pane_mount(&self, card_w: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let s = &self.settings;
         let mounted = self.mount.as_ref();
-        // The rclone a mount would run, found the way the engine finds it.
+        // Windows uses native Cloud Files API (cfapi); Unix uses rclone.
         let rclone = gdirect::mount::rclone();
-        let found = rclone.is_absolute();
+        let found = cfg!(windows) || rclone.is_absolute();
         let status_bg = if mounted.is_some() {
             ColorRole::TERTIARY_CONTAINER
         } else {
@@ -862,7 +862,11 @@ impl Gdirect {
                 d.child(
                     material_button("reveal-mount", ButtonVariant::Text)
                         .on_click(move |_, _, cx| cx.open_with_system(&path))
-                        .child(t("在访达中打开", "Open in Finder")),
+                        .child(if cfg!(windows) {
+                            t("在资源管理器中打开", "Open in Explorer")
+                        } else {
+                            t("在访达中打开", "Open in Finder")
+                        }),
                 )
             })
             .child(
@@ -960,7 +964,20 @@ impl Gdirect {
                                     .into_any_element(),
                             ),
                         ),
-                        if found {
+                        if cfg!(windows) {
+                            ui::setting_row(
+                                "check_circle",
+                                "Windows Cloud Files (cfapi)",
+                                Some(
+                                    t(
+                                        "系统原生云盘，支持右键「始终保留在此设备上」和「释放空间」",
+                                        "Native Windows Cloud Files; right-click for Always keep on this device / Free up space",
+                                    )
+                                    .into(),
+                                ),
+                                None,
+                            )
+                        } else if found {
                             ui::setting_row_with(
                                 "check_circle",
                                 "rclone",
@@ -971,10 +988,17 @@ impl Gdirect {
                             self.rclone_missing(cx)
                         },
                     ]))
-                    .child(ui::footnote(t(
-                        "挂载通过 rclone 1.75.2+ 进行，经由扫描到的线路访问 Google。写入先进缓存，再在后台上传。macOS 使用内置 NFS，无需 FUSE。",
-                        "Mounting uses rclone 1.75.2+ and reaches Google over the scanned routes. Writes go to the cache first, then upload in the background. macOS uses its built-in NFS, so no FUSE is needed.",
-                    ))),
+                    .child(ui::footnote(if cfg!(windows) {
+                        t(
+                            "Windows 使用系统原生 Cloud Files (cfapi) 挂载，无需 rclone 或 WinFsp，直接通过扫描到的 Google 直连线路按需下载。挂载目录需位于 NTFS 分区。",
+                            "Windows mounts via native Cloud Files (cfapi) without rclone or WinFsp, streaming directly over scanned Google endpoints. The mount folder must be on an NTFS volume.",
+                        )
+                    } else {
+                        t(
+                            "挂载通过 rclone 1.75.2+ 进行，经由扫描到的线路访问 Google。写入先进缓存，再在后台上传。macOS 使用内置 NFS，无需 FUSE。",
+                            "Mounting uses rclone 1.75.2+ and reaches Google over the scanned routes. Writes go to the cache first, then upload in the background. macOS uses its built-in NFS, so no FUSE is needed.",
+                        )
+                    })),
             )
     }
 

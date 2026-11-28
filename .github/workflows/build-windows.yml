@@ -79,3 +79,83 @@ jobs:
           name: gdirect-windows-cfapi
           path: target/x86_64-pc-windows-gnu/release/gdirect.exe
           if-no-files-found: error
+
+  build-desktop-windows:
+    name: Build gdirect-desktop GUI (x86_64-pc-windows-gnu)
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      OPENSSL_STATIC: '1'
+      CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: gcc
+      CC: gcc
+      CXX: g++
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: gdirect
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - id: msys2
+        uses: msys2/setup-msys2@v2
+        continue-on-error: true
+        with:
+          msystem: MINGW64
+          path-type: inherit
+          update: true
+          install: >-
+            make patch tar xz diffutils
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-openssl
+            mingw-w64-x86_64-pkgconf
+      - if: steps.msys2.outcome == 'failure'
+        name: Remove partial MSYS2 install
+        shell: pwsh
+        run: Remove-Item -Recurse -Force "$env:RUNNER_TEMP\msys64" -ErrorAction SilentlyContinue
+      - if: steps.msys2.outcome == 'failure'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          path-type: inherit
+          update: true
+          install: >-
+            make patch tar xz diffutils
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-openssl
+            mingw-w64-x86_64-pkgconf
+      - name: Configure OpenSSL prefix
+        shell: msys2 {0}
+        run: echo "OPENSSL_PREFIX=$(cygpath -m /mingw64)" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-cfapi-windows-gnu
+          workspaces: gdirect/desktop -> target
+      - uses: actions/cache@v4
+        with:
+          path: gdirect/target/libaria2
+          key: aria2-v2-windows-gnu-${{ hashFiles('gdirect/scripts/build-libaria2.sh', 'gdirect/vendor/**') }}
+      - shell: msys2 {0}
+        working-directory: gdirect
+        run: test -f target/libaria2/lib/libaria2.a || ./scripts/build-libaria2.sh
+      - shell: msys2 {0}
+        working-directory: gdirect/desktop
+        run: cargo build --release --locked --target x86_64-pc-windows-gnu
+      - name: Install WiX
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          "$env:USERPROFILE\.dotnet\tools" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      - name: Package MSI installer
+        shell: pwsh
+        working-directory: gdirect
+        run: python scripts/package-desktop.py --target x86_64-pc-windows-gnu
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gdirect-desktop-windows-cfapi
+          path: |
+            gdirect/dist/gdirect-desktop-windows-x64.msi
+            gdirect/desktop/target/x86_64-pc-windows-gnu/release/gdirect-desktop.exe
+          if-no-files-found: error

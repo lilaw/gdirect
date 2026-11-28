@@ -88,7 +88,7 @@ mod win {
     use crate::api::Api;
     use anyhow::{Context, Result, bail, ensure};
     use std::{
-        collections::HashSet,
+        collections::{HashMap, HashSet},
         ffi::OsStr,
         fs,
         io::Read,
@@ -96,7 +96,10 @@ mod win {
         os::windows::ffi::OsStrExt,
         path::{Path, PathBuf},
         ptr,
-        sync::atomic::{AtomicBool, Ordering},
+        sync::{
+            Mutex, OnceLock,
+            atomic::{AtomicBool, Ordering},
+        },
         time::Duration,
     };
     use windows_sys::{
@@ -151,31 +154,21 @@ mod win {
         api: Api,
     }
 
-    fn default_mount() -> Result<PathBuf> {
-        Ok(dirs::home_dir()
-            .context("cannot locate home directory")?
-            .join("GoogleDrive"))
+    struct ActiveMount {
+        path: PathBuf,
+        conn_key: CF_CONNECTION_KEY,
+        ctx_ptr: usize,
     }
 
-    fn to_wide(s: &OsStr) -> Vec<u16> {
-        s.encode_wide().chain(std::iter::once(0)).collect()
+    fn active_mounts() -> &'static Mutex<HashMap<String, ActiveMount>> {
+        static ACTIVE: OnceLock<Mutex<HashMap<String, ActiveMount>>> = OnceLock::new();
+        ACTIVE.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
-    fn check_hr(hr: i32, action: &str) -> Result<()> {
-        if hr < 0 {
-            bail!("{action} failed (HRESULT 0x{:08X})", hr as u32);
-        }
-        Ok(())
-    }
-
-    unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> i32 {
-        STOP.store(true, Ordering::SeqCst);
-        1
-    }
-
-    /// Mounts Google Drive via Windows Cloud Files API (`cfapi`) in the
-    /// foreground until Ctrl-C.
-    pub fn run(api: &Api, path: Option<&Path>) -> Result<()> {
+    fn connect_sync_root(
+        api: &Api,
+        path: Option<&Path>,
+    ) -> Result<(PathBuf, String, CF_CONNECTION_KEY, *mut SyncContext)> {
         let account = api.account.clone().context("run gdirect login first")?;
         // Fail fast if saved login is expired/broken.
         api.token()?;
@@ -265,6 +258,77 @@ mod win {
             unsafe { drop(Box::from_raw(ctx)) };
             check_hr(hr, "CfConnectSyncRoot")?;
         }
+        Ok((root, account, conn_key, ctx))
+    }
+
+    /// Starts an in-process Windows Cloud Files mount (non-blocking; used by
+    /// the desktop GUI).
+    pub fn start_background(api: &Api, path: Option<&Path>) -> Result<PathBuf> {
+        let account = api.account.clone().context("run gdirect login first")?;
+        ensure!(
+            !active_mounts().lock().unwrap().contains_key(&account),
+            "{account} is already mounted"
+        );
+        let (root, account, conn_key, ctx) = connect_sync_root(api, path)?;
+        active_mounts().lock().unwrap().insert(
+            account,
+            ActiveMount {
+                path: root.clone(),
+                conn_key,
+                ctx_ptr: ctx as usize,
+            },
+        );
+        Ok(root)
+    }
+
+    /// Disconnects an active in-process Windows Cloud Files mount (offline
+    /// files on disk are preserved).
+    pub fn stop_background(account: &str) -> Result<()> {
+        let active = active_mounts()
+            .lock()
+            .unwrap()
+            .remove(account)
+            .with_context(|| format!("{account} is not mounted"))?;
+        let _ = unsafe { CfDisconnectSyncRoot(active.conn_key) };
+        unsafe { drop(Box::from_raw(active.ctx_ptr as *mut SyncContext)) };
+        Ok(())
+    }
+
+    /// Returns the mounted sync root path for `account`, if currently active.
+    pub fn active_path(account: &str) -> Option<PathBuf> {
+        active_mounts()
+            .lock()
+            .unwrap()
+            .get(account)
+            .map(|m| m.path.clone())
+    }
+
+    fn default_mount() -> Result<PathBuf> {
+        Ok(dirs::home_dir()
+            .context("cannot locate home directory")?
+            .join("GoogleDrive"))
+    }
+
+    fn to_wide(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn check_hr(hr: i32, action: &str) -> Result<()> {
+        if hr < 0 {
+            bail!("{action} failed (HRESULT 0x{:08X})", hr as u32);
+        }
+        Ok(())
+    }
+
+    unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> i32 {
+        STOP.store(true, Ordering::SeqCst);
+        1
+    }
+
+    /// Mounts Google Drive via Windows Cloud Files API (`cfapi`) in the
+    /// foreground until Ctrl-C.
+    pub fn run(api: &Api, path: Option<&Path>) -> Result<()> {
+        let (root, account, conn_key, ctx) = connect_sync_root(api, path)?;
 
         STOP.store(false, Ordering::SeqCst);
         unsafe {
@@ -568,7 +632,7 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{run, unregister};
+pub use win::{active_path, run, start_background, stop_background, unregister};
 
 #[cfg(test)]
 mod tests {
