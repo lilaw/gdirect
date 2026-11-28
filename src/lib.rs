@@ -1,6 +1,7 @@
 //! gdirect's engine, shared by the `gdirect` command and the desktop client.
 pub mod api;
 pub mod auth;
+pub mod cfapi;
 pub mod download;
 pub mod drive;
 pub mod mount;

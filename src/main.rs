@@ -149,16 +149,19 @@ enum Commands {
         #[command(flatten)]
         route: Route,
     },
-    /// Mount Drive locally using rclone (macOS NFS; Linux/Windows FUSE)
+    /// Mount Drive locally (Windows: native Cloud Files / cfapi; macOS NFS; Linux FUSE)
     Mount {
         /// Mount directory (default: ~/GoogleDrive)
         path: Option<PathBuf>,
-        /// Mount without write access
+        /// Mount without write access (rclone backend)
         #[arg(long)]
         read_only: bool,
         /// Stay in the foreground and stop with Ctrl-C (always on Windows)
         #[arg(long)]
         foreground: bool,
+        /// Use rclone + WinFsp instead of Windows native Cloud Files (cfapi)
+        #[arg(long)]
+        rclone: bool,
         /// Parallel rclone transfers, 1-16 (default: value saved in browse, else 8)
         #[arg(short = 'j', long, value_parser = clap::value_parser!(u8).range(1..=16))]
         connections: Option<u8>,
@@ -173,8 +176,14 @@ enum Commands {
         #[arg(last = true, required = true)]
         command: Vec<std::ffi::OsString>,
     },
-    /// Unmount a background mount (default: the default account's, or the only one)
-    Unmount,
+    /// Unmount a background mount (or unregister a Windows Cloud Files sync root)
+    Unmount {
+        /// Unregister the Windows Cloud Files (cfapi) sync root at PATH (default: ~/GoogleDrive)
+        #[arg(long)]
+        unregister: bool,
+        /// Sync root path for --unregister
+        path: Option<PathBuf>,
+    },
     /// Upload a local file, or a folder with --recursive (repeat the command to resume)
     Upload {
         /// Local file, or folder with --recursive
@@ -295,12 +304,24 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Scan { ips, .. } => {
             scan::run(&db, ips.as_deref())?;
         }
-        Commands::Unmount => {
-            let asked = match cli.account.as_deref() {
-                Some(_) => account()?,
-                None => None,
-            };
-            mount::unmount(&db, asked.as_deref())?
+        Commands::Unmount { unregister, path } => {
+            if unregister {
+                #[cfg(windows)]
+                {
+                    gdirect::cfapi::unregister(path.as_deref())?;
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = path;
+                    anyhow::bail!("--unregister is only supported on Windows Cloud Files mounts");
+                }
+            } else {
+                let asked = match cli.account.as_deref() {
+                    Some(_) => account()?,
+                    None => None,
+                };
+                mount::unmount(&db, asked.as_deref())?;
+            }
         }
         Commands::Logout { account: name, all } => {
             logout(&db, all, name.as_deref().or(cli.account.as_deref()))?
@@ -331,6 +352,7 @@ fn run(cli: Cli) -> Result<()> {
             path,
             read_only,
             foreground,
+            rclone,
             connections,
             route,
         } => {
@@ -348,6 +370,12 @@ fn run(cli: Cli) -> Result<()> {
                     )
                 }
             };
+            #[cfg(windows)]
+            if !rclone {
+                gdirect::cfapi::run(&api, path.as_deref())?;
+                return Ok(());
+            }
+            let _ = rclone;
             mount::run(
                 &api,
                 path.as_deref(),

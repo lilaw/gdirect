@@ -993,6 +993,42 @@ impl Api {
         )?;
         Ok(serde_json::from_value(data)?)
     }
+    /// Streams bytes `[offset, offset + len)` of a Drive file over the pinned
+    /// Google Front End route (with automatic SNI/endpoint failover and token
+    /// refresh).
+    pub fn download_range(
+        &self,
+        id: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<reqwest::blocking::Response> {
+        ensure!(crate::drive::valid_id(id), "invalid file ID");
+        ensure!(len > 0, "range length must be positive");
+        let end = offset.saturating_add(len - 1);
+        let range = format!("bytes={offset}-{end}");
+        let path = format!("drive/v3/files/{id}");
+        let build = |client: &Client, forged: Option<&str>, token: &str| {
+            client
+                .get(url_for(forged, &path))
+                .query(&[("alt", "media"), ("supportsAllDrives", "true")])
+                .header(reqwest::header::RANGE, &range)
+                .bearer_auth(token)
+        };
+        let token = self.token()?;
+        let mut response = self.deliver(|client, forged| build(client, forged, &token))?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED
+            && std::env::var_os("GDIRECT_ACCESS_TOKEN").is_none()
+        {
+            let token = self.refresh()?;
+            response = self.deliver(|client, forged| build(client, forged, &token))?;
+        }
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        let body = response.text().map_err(|e| e.without_url())?;
+        anyhow::bail!("{}", drive_error(status, &body))
+    }
     pub fn cached(&self, folder: &str) -> Result<Vec<File>> {
         Store::open(&self.db)?
             .cached(self.account.as_deref().unwrap_or_default(), folder)?

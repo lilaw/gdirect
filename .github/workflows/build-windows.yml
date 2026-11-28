@@ -1,0 +1,81 @@
+name: Build Windows (CFAPI)
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    name: Build gdirect.exe (x86_64-pc-windows-gnu)
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      OPENSSL_STATIC: '1'
+      CARGO_BUILD_TARGET: x86_64-pc-windows-gnu
+      CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: gcc
+      CC: gcc
+      CXX: g++
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+          components: rustfmt, clippy
+      - id: msys2
+        uses: msys2/setup-msys2@v2
+        continue-on-error: true
+        with:
+          msystem: MINGW64
+          path-type: inherit
+          update: true
+          install: >-
+            make patch tar xz diffutils
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-openssl
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-python
+      - if: steps.msys2.outcome == 'failure'
+        name: Remove partial MSYS2 install
+        shell: pwsh
+        run: Remove-Item -Recurse -Force "$env:RUNNER_TEMP\msys64" -ErrorAction SilentlyContinue
+      - if: steps.msys2.outcome == 'failure'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          path-type: inherit
+          update: true
+          install: >-
+            make patch tar xz diffutils
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-openssl
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-python
+      - name: Configure OpenSSL prefix
+        shell: msys2 {0}
+        run: echo "OPENSSL_PREFIX=$(cygpath -m /mingw64)" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cfapi-windows-gnu
+      - uses: actions/cache@v4
+        with:
+          path: target/libaria2
+          key: aria2-v2-windows-gnu-${{ hashFiles('scripts/build-libaria2.sh', 'vendor/**') }}
+      - shell: msys2 {0}
+        run: test -f target/libaria2/lib/libaria2.a || ./scripts/build-libaria2.sh
+      - shell: msys2 {0}
+        run: cargo test --locked
+      - shell: msys2 {0}
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - shell: msys2 {0}
+        run: cargo build --release --locked
+      - name: Smoke test standalone binary
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          & ./target/x86_64-pc-windows-gnu/release/gdirect.exe --version
+          if ($LASTEXITCODE -ne 0) { throw 'Standalone Windows binary failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gdirect-windows-cfapi
+          path: target/x86_64-pc-windows-gnu/release/gdirect.exe
+          if-no-files-found: error
