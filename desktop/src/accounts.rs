@@ -353,6 +353,41 @@ impl Gdirect {
         }
     }
 
+    pub fn unregister_mount(&mut self, cx: &mut Context<Self>) {
+        if self.mount_busy || self.mount.is_some() {
+            return;
+        }
+        let path = self.settings.mount_path.clone();
+        self.mount_busy = true;
+        self.background(
+            move || -> anyhow::Result<()> {
+                #[cfg(windows)]
+                {
+                    gdirect::cfapi::unregister(Some(&path))
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = path;
+                    Ok(())
+                }
+            },
+            |this, result, cx| {
+                this.mount_busy = false;
+                match result {
+                    Ok(()) => this.say(
+                        t(
+                            "已移除云盘注册并清理未离线的空壳占位符（已离线文件保留）",
+                            "Unregistered sync root and cleaned cloud-only placeholders (offline files kept).",
+                        ),
+                        cx,
+                    ),
+                    Err(e) => this.say(tf!("移除失败：{e:#}", "Couldn’t unregister: {e:#}"), cx),
+                }
+            },
+        );
+        cx.notify();
+    }
+
     pub fn toggle_mount(&mut self, cx: &mut Context<Self>) {
         let Some(account) = self.account.clone() else {
             return;

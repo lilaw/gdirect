@@ -814,6 +814,16 @@ impl Gdirect {
         // Windows uses native Cloud Files API (cfapi); Unix uses rclone.
         let rclone = gdirect::mount::rclone();
         let found = cfg!(windows) || rclone.is_absolute();
+        let can_unregister = {
+            #[cfg(windows)]
+            {
+                mounted.is_none() && gdirect::cfapi::is_registered(&s.mount_path)
+            }
+            #[cfg(not(windows))]
+            {
+                false
+            }
+        };
         let status_bg = if mounted.is_some() {
             ColorRole::TERTIARY_CONTAINER
         } else {
@@ -867,6 +877,15 @@ impl Gdirect {
                         } else {
                             t("在访达中打开", "Open in Finder")
                         }),
+                )
+            })
+            .when(can_unregister, |d| {
+                d.child(
+                    material_button("unregister-mount", ButtonVariant::Text)
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.unregister_mount(cx)),
+                        )
+                        .child(t("彻底移除目录", "Remove sync folder")),
                 )
             })
             .child(

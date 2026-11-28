@@ -105,17 +105,17 @@ mod win {
     use crate::api::{Api, Query};
     use anyhow::{Context, Result, bail, ensure};
     use std::{
-        collections::{HashMap, HashSet},
+        collections::{BTreeMap, HashMap, HashSet},
         ffi::OsStr,
         fs,
         io::Read,
         mem::{offset_of, size_of},
-        os::windows::{ffi::OsStrExt, process::CommandExt},
+        os::windows::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
         path::{Path, PathBuf},
         process::Command,
         ptr,
         sync::{
-            Arc, Mutex, OnceLock,
+            Arc, Condvar, Mutex, OnceLock,
             atomic::{AtomicBool, Ordering},
         },
         time::Duration,
@@ -134,32 +134,52 @@ mod win {
         core::HSTRING,
     };
     use windows_sys::Win32::{
-        Foundation::NTSTATUS,
+        Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS},
         Storage::{
             CloudFilters::{
                 CF_CALLBACK_FETCH_DATA_FLAG_EXPLICIT_HYDRATION, CF_CALLBACK_INFO,
-                CF_CALLBACK_PARAMETERS, CF_CALLBACK_REGISTRATION, CF_CALLBACK_TYPE_FETCH_DATA, CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS,
-                CF_CALLBACK_TYPE_NONE, CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE,
-                CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION,
+                CF_CALLBACK_PARAMETERS, CF_CALLBACK_REGISTRATION, CF_CALLBACK_TYPE_FETCH_DATA,
+                CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS, CF_CALLBACK_TYPE_NONE,
+                CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE, CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION,
                 CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH, CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO,
-                CF_CONNECTION_KEY, CF_FS_METADATA, CF_OPERATION_ACK_DEHYDRATE_FLAG_NONE,
-                CF_OPERATION_INFO, CF_OPERATION_PARAMETERS, CF_OPERATION_PARAMETERS_0,
-                CF_OPERATION_PARAMETERS_0_0, CF_OPERATION_PARAMETERS_0_4,
-                CF_OPERATION_PARAMETERS_0_5, CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
+                CF_CONNECTION_KEY, CF_DEHYDRATE_FLAG_NONE, CF_FS_METADATA, CF_HYDRATE_FLAG_NONE,
+                CF_IN_SYNC_STATE_IN_SYNC, CF_OPERATION_ACK_DEHYDRATE_FLAG_NONE, CF_OPERATION_INFO,
+                CF_OPERATION_PARAMETERS, CF_OPERATION_PARAMETERS_0, CF_OPERATION_PARAMETERS_0_0,
+                CF_OPERATION_PARAMETERS_0_4, CF_OPERATION_PARAMETERS_0_5,
+                CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
                 CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION,
                 CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_NONE, CF_OPERATION_TYPE_ACK_DEHYDRATE,
                 CF_OPERATION_TYPE_TRANSFER_DATA, CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS,
-                CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC, CF_PLACEHOLDER_CREATE_INFO,
-                CfConnectSyncRoot, CfDisconnectSyncRoot, CfExecute, CfReportProviderProgress,
-                CfUnregisterSyncRoot,
+                CF_PIN_STATE_UNSPECIFIED, CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
+                CF_PLACEHOLDER_CREATE_INFO, CF_PLACEHOLDER_STATE_PARTIAL,
+                CF_PROVIDER_STATUS_DISCONNECTED, CF_PROVIDER_STATUS_IDLE,
+                CF_SET_IN_SYNC_FLAG_NONE, CF_SET_PIN_FLAG_NONE,
+                CfConnectSyncRoot, CfDehydratePlaceholder, CfDisconnectSyncRoot, CfExecute,
+                CfGetPlaceholderStateFromAttributeTag, CfHydratePlaceholder,
+                CfReportProviderProgress, CfSetInSyncState, CfSetPinState, CfUnregisterSyncRoot,
+                CfUpdateSyncProviderStatus,
             },
-            FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO},
+            FileSystem::{
+                CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+                FILE_ATTRIBUTE_PINNED, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+                FILE_ATTRIBUTE_TAG_INFO, FILE_ATTRIBUTE_UNPINNED, FILE_BASIC_INFO,
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+                FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_INFORMATION, FILE_READ_ATTRIBUTES,
+                FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+                FILE_WRITE_DATA, FileAttributeTagInfo, GetFileInformationByHandleEx,
+                OPEN_EXISTING, ReadDirectoryChangesW,
+            },
         },
-        System::{Console::SetConsoleCtrlHandler, CorrelationVector::CORRELATION_VECTOR},
+        System::{
+            Console::SetConsoleCtrlHandler, CorrelationVector::CORRELATION_VECTOR, IO::CancelIoEx,
+        },
+        UI::Shell::SHChangeNotify,
     };
 
     const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB (4096-byte aligned for cfapi)
+    const PARALLEL_STREAMS: usize = 4;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const SHCNE_ASSOCCHANGED_I32: i32 = 0x0800_0000;
     const STATUS_SUCCESS: NTSTATUS = 0;
     const STATUS_UNSUCCESSFUL: NTSTATUS = -1073741823; // 0xC0000001
 
@@ -167,6 +187,22 @@ mod win {
 
     struct SyncContext {
         api: Api,
+    }
+
+    struct WatcherControl {
+        stop: Arc<AtomicBool>,
+        dir_handle: usize,
+    }
+
+    impl WatcherControl {
+        fn stop(&self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if self.dir_handle != 0 {
+                unsafe {
+                    let _ = CancelIoEx(self.dir_handle as HANDLE, ptr::null());
+                }
+            }
+        }
     }
 
     /// Value-copied callback ticket so `CfExecute` can run asynchronously on a
@@ -211,6 +247,7 @@ mod win {
         path: PathBuf,
         conn_key: CF_CONNECTION_KEY,
         ctx: Arc<SyncContext>,
+        watcher: WatcherControl,
     }
 
     fn active_mounts() -> &'static Mutex<HashMap<String, ActiveMount>> {
@@ -259,9 +296,6 @@ mod win {
             .get()
             .with_context(|| format!("cannot open StorageFolder for {}", root.display()))?;
 
-        // Upgrade path: if an older gdirect build registered `root` via raw
-        // `CfRegisterSyncRoot` without a Shell SyncRoot entry, clean that raw
-        // reparse tag first so `StorageProviderSyncRootManager::Register` succeeds.
         if StorageProviderSyncRootManager::GetSyncRootInformationForFolder(&folder).is_err() {
             let root_w = to_wide(root.as_os_str());
             let _ = unsafe { CfUnregisterSyncRoot(root_w.as_ptr()) };
@@ -275,9 +309,6 @@ mod win {
         info.SetDisplayNameResource(&HSTRING::from(format!("Google Drive ({account})")))?;
         info.SetIconResource(&HSTRING::from("%SystemRoot%\\system32\\imageres.dll,-1043"))?;
         info.SetVersion(&HSTRING::from(env!("CARGO_PKG_VERSION")))?;
-        // Progressive hydration prevents Explorer thumbnail/metadata reads from
-        // downloading multi-GB files completely, while AllowPinning=true lets
-        // "Always keep on this device" hydrate 100% of pinned files.
         info.SetHydrationPolicy(StorageProviderHydrationPolicy::Progressive)?;
         info.SetHydrationPolicyModifier(
             StorageProviderHydrationPolicyModifier::StreamingAllowed
@@ -301,12 +332,322 @@ mod win {
         Ok(())
     }
 
+    /// Watches the Sync Root for Explorer's "Always keep on this device"
+    /// (`FILE_ATTRIBUTE_PINNED`) and "Free up space" (`FILE_ATTRIBUTE_UNPINNED`)
+    /// attribute changes, calling `CfHydratePlaceholder` /
+    /// `CfDehydratePlaceholder` automatically.
+    fn spawn_pin_watcher(root: PathBuf) -> WatcherControl {
+        let stop = Arc::new(AtomicBool::new(false));
+        let root_w = to_wide(root.as_os_str());
+        let handle = unsafe {
+            CreateFileW(
+                root_w.as_ptr(),
+                FILE_LIST_DIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return WatcherControl {
+                stop,
+                dir_handle: 0,
+            };
+        }
+        let handle_usize = handle as usize;
+        let stop_thread = stop.clone();
+
+        std::thread::spawn(move || {
+            let inflight: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
+            // Resume any files that were already pinned before this mount started.
+            scan_existing_pins(&root, &stop_thread, &inflight);
+
+            let mut buf = vec![0u64; 8192]; // 64 KiB aligned buffer
+            while !stop_thread.load(Ordering::Relaxed) {
+                let mut returned: u32 = 0;
+                let ok = unsafe {
+                    ReadDirectoryChangesW(
+                        handle_usize as HANDLE,
+                        buf.as_mut_ptr().cast(),
+                        (buf.len() * size_of::<u64>()) as u32,
+                        1,
+                        FILE_NOTIFY_CHANGE_ATTRIBUTES,
+                        &mut returned,
+                        ptr::null_mut(),
+                        None,
+                    )
+                };
+                if ok == 0 || stop_thread.load(Ordering::Relaxed) {
+                    break;
+                }
+                if returned == 0 {
+                    continue;
+                }
+                let base_ptr = buf.as_ptr().cast::<u8>();
+                let mut offset = 0usize;
+                loop {
+                    if offset + size_of::<FILE_NOTIFY_INFORMATION>() > returned as usize {
+                        break;
+                    }
+                    let entry =
+                        unsafe { &*(base_ptr.add(offset).cast::<FILE_NOTIFY_INFORMATION>()) };
+                    let name_u16_len = (entry.FileNameLength as usize) / 2;
+                    let name_ptr = entry.FileName.as_ptr();
+                    let rel = String::from_utf16_lossy(unsafe {
+                        std::slice::from_raw_parts(name_ptr, name_u16_len)
+                    });
+                    if !rel.is_empty() {
+                        handle_pin_change(root.join(rel), &stop_thread, &inflight);
+                    }
+                    if entry.NextEntryOffset == 0 {
+                        break;
+                    }
+                    offset += entry.NextEntryOffset as usize;
+                }
+            }
+            unsafe {
+                let _ = CloseHandle(handle_usize as HANDLE);
+            }
+        });
+
+        WatcherControl {
+            stop,
+            dir_handle: handle_usize,
+        }
+    }
+
+    /// Walks already-populated local directories on startup (without triggering
+    /// cloud population of unvisited folders) to hydrate any files with pending
+    /// `FILE_ATTRIBUTE_PINNED`.
+    fn scan_existing_pins(
+        dir: &Path,
+        stop: &Arc<AtomicBool>,
+        inflight: &Arc<Mutex<HashSet<PathBuf>>>,
+    ) {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let attrs = meta.file_attributes();
+            let path = entry.path();
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                if (attrs & FILE_ATTRIBUTE_PINNED) != 0 {
+                    handle_pin_change(path, stop, inflight);
+                } else if is_dir_populated(&path) {
+                    scan_existing_pins(&path, stop, inflight);
+                }
+            } else if (attrs & (FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED)) != 0 {
+                handle_pin_change(path, stop, inflight);
+            }
+        }
+    }
+
+    fn is_dir_populated(path: &Path) -> bool {
+        let path_w = to_wide(path.as_os_str());
+        let h = unsafe {
+            CreateFileW(
+                path_w.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                ptr::null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE || h.is_null() {
+            return false;
+        }
+        let mut tag_info = FILE_ATTRIBUTE_TAG_INFO {
+            FileAttributes: 0,
+            ReparseTag: 0,
+        };
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                h,
+                FileAttributeTagInfo,
+                (&raw mut tag_info).cast(),
+                size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+        };
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        if ok == 0 {
+            return false;
+        }
+        let state = unsafe {
+            CfGetPlaceholderStateFromAttributeTag(tag_info.FileAttributes, tag_info.ReparseTag)
+        };
+        (state & CF_PLACEHOLDER_STATE_PARTIAL) == 0
+    }
+
+    fn handle_pin_change(
+        path: PathBuf,
+        stop: &Arc<AtomicBool>,
+        inflight: &Arc<Mutex<HashSet<PathBuf>>>,
+    ) {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            return;
+        };
+        let attrs = meta.file_attributes();
+        let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+
+        if (attrs & FILE_ATTRIBUTE_PINNED) != 0 {
+            if is_dir {
+                let stop_c = stop.clone();
+                let inflight_c = inflight.clone();
+                std::thread::spawn(move || {
+                    hydrate_folder_recursive(&path, &stop_c, &inflight_c);
+                });
+            } else if (attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0 {
+                spawn_hydrate_file(path, inflight);
+            }
+        } else if !is_dir && (attrs & FILE_ATTRIBUTE_UNPINNED) != 0 {
+            std::thread::spawn(move || {
+                dehydrate_file(&path);
+            });
+        }
+    }
+
+    fn hydrate_folder_recursive(
+        dir: &Path,
+        stop: &Arc<AtomicBool>,
+        inflight: &Arc<Mutex<HashSet<PathBuf>>>,
+    ) {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let attrs = meta.file_attributes();
+            let path = entry.path();
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                hydrate_folder_recursive(&path, stop, inflight);
+            } else if (attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0 {
+                spawn_hydrate_file(path, inflight);
+            }
+        }
+    }
+
+    fn spawn_hydrate_file(path: PathBuf, inflight: &Arc<Mutex<HashSet<PathBuf>>>) {
+        {
+            let mut set = inflight.lock().unwrap();
+            if !set.insert(path.clone()) {
+                return;
+            }
+        }
+        let inflight_c = inflight.clone();
+        std::thread::spawn(move || {
+            let path_w = to_wide(path.as_os_str());
+            let h = unsafe {
+                CreateFileW(
+                    path_w.as_ptr(),
+                    FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    ptr::null_mut(),
+                )
+            };
+            if h != INVALID_HANDLE_VALUE && !h.is_null() {
+                let hr = unsafe {
+                    CfHydratePlaceholder(h, 0, -1, CF_HYDRATE_FLAG_NONE, ptr::null_mut())
+                };
+                if hr >= 0 {
+                    let _ = unsafe {
+                        CfSetInSyncState(
+                            h,
+                            CF_IN_SYNC_STATE_IN_SYNC,
+                            CF_SET_IN_SYNC_FLAG_NONE,
+                            ptr::null_mut(),
+                        )
+                    };
+                } else {
+                    eprintln!(
+                        "cfapi: CfHydratePlaceholder({}) failed: 0x{:08X}",
+                        path.display(),
+                        hr as u32
+                    );
+                }
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+            }
+            inflight_c.lock().unwrap().remove(&path);
+        });
+    }
+
+    fn dehydrate_file(path: &Path) {
+        let path_w = to_wide(path.as_os_str());
+        let h = unsafe {
+            CreateFileW(
+                path_w.as_ptr(),
+                FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ptr::null(),
+                OPEN_EXISTING,
+                0,
+                ptr::null_mut(),
+            )
+        };
+        if h != INVALID_HANDLE_VALUE && !h.is_null() {
+            let _ = unsafe {
+                CfDehydratePlaceholder(h, 0, -1, CF_DEHYDRATE_FLAG_NONE, ptr::null_mut())
+            };
+            let _ = unsafe {
+                CfSetPinState(
+                    h,
+                    CF_PIN_STATE_UNSPECIFIED,
+                    CF_SET_PIN_FLAG_NONE,
+                    ptr::null_mut(),
+                )
+            };
+            let _ = unsafe {
+                CfSetInSyncState(
+                    h,
+                    CF_IN_SYNC_STATE_IN_SYNC,
+                    CF_SET_IN_SYNC_FLAG_NONE,
+                    ptr::null_mut(),
+                )
+            };
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+
     fn connect_sync_root(
         api: &Api,
         path: Option<&Path>,
-    ) -> Result<(PathBuf, String, CF_CONNECTION_KEY, Arc<SyncContext>)> {
+    ) -> Result<(
+        PathBuf,
+        String,
+        CF_CONNECTION_KEY,
+        Arc<SyncContext>,
+        WatcherControl,
+    )> {
         let account = api.account.clone().context("run gdirect login first")?;
-        // Fail fast if saved login is expired/broken.
         api.token()?;
 
         let root = path
@@ -353,7 +694,16 @@ mod win {
             )
         };
         check_hr(hr, "CfConnectSyncRoot")?;
-        Ok((root, account, conn_key, ctx))
+
+        // Mark provider online and notify Windows Explorer so cloud badges and
+        // "Always keep on this device" context menus appear without restarting Explorer.
+        let _ = unsafe { CfUpdateSyncProviderStatus(conn_key, CF_PROVIDER_STATUS_IDLE) };
+        unsafe {
+            SHChangeNotify(SHCNE_ASSOCCHANGED_I32, 0, ptr::null(), ptr::null());
+        }
+
+        let watcher = spawn_pin_watcher(root.clone());
+        Ok((root, account, conn_key, ctx, watcher))
     }
 
     /// Starts an in-process Windows Cloud Files mount (non-blocking; used by
@@ -365,13 +715,14 @@ mod win {
             !active_mounts().lock().unwrap().contains_key(&account),
             "{account} is already mounted"
         );
-        let (root, account, conn_key, ctx) = connect_sync_root(api, path)?;
+        let (root, account, conn_key, ctx, watcher) = connect_sync_root(api, path)?;
         active_mounts().lock().unwrap().insert(
             account,
             ActiveMount {
                 path: root.clone(),
                 conn_key,
                 ctx,
+                watcher,
             },
         );
         Ok(root)
@@ -385,6 +736,9 @@ mod win {
             .unwrap()
             .remove(account)
             .with_context(|| format!("{account} is not mounted"))?;
+        active.watcher.stop();
+        let _ =
+            unsafe { CfUpdateSyncProviderStatus(active.conn_key, CF_PROVIDER_STATUS_DISCONNECTED) };
         let _ = unsafe { CfDisconnectSyncRoot(active.conn_key) };
         drop(active.ctx);
         Ok(())
@@ -397,6 +751,23 @@ mod win {
             .unwrap()
             .get(account)
             .map(|m| m.path.clone())
+    }
+
+    /// Returns true if `path` is currently registered with Windows SyncRootManager.
+    pub fn is_registered(path: &Path) -> bool {
+        if !path.exists() {
+            return false;
+        }
+        let Ok(root) = std::path::absolute(path) else {
+            return false;
+        };
+        let root_h = HSTRING::from(root.as_os_str());
+        StorageFolder::GetFolderFromPathAsync(&root_h)
+            .and_then(|op| op.get())
+            .and_then(|folder| {
+                StorageProviderSyncRootManager::GetSyncRootInformationForFolder(&folder)
+            })
+            .is_ok()
     }
 
     fn default_mount() -> Result<PathBuf> {
@@ -425,7 +796,7 @@ mod win {
     /// foreground until Ctrl-C.
     pub fn run(api: &Api, path: Option<&Path>, thumbnails: bool) -> Result<()> {
         set_thumbnails(thumbnails);
-        let (root, account, conn_key, ctx) = connect_sync_root(api, path)?;
+        let (root, account, conn_key, ctx, watcher) = connect_sync_root(api, path)?;
 
         STOP.store(false, Ordering::SeqCst);
         unsafe {
@@ -444,13 +815,17 @@ mod win {
         }
 
         eprintln!("Disconnecting Cloud Files sync root...");
+        watcher.stop();
+        let _ = unsafe { CfUpdateSyncProviderStatus(conn_key, CF_PROVIDER_STATUS_DISCONNECTED) };
         let _ = unsafe { CfDisconnectSyncRoot(conn_key) };
         drop(ctx);
         Ok(())
     }
 
     /// Unregisters a Windows Cloud Files sync root directory from both Explorer
-    /// (`StorageProviderSyncRootManager`) and the Cloud Filter driver.
+    /// (`StorageProviderSyncRootManager`) and the Cloud Filter driver, and
+    /// removes unhydrated 0-byte cloud placeholders while keeping any
+    /// offline-downloaded files intact.
     pub fn unregister(path: Option<&Path>) -> Result<()> {
         let root = path
             .map(Path::to_path_buf)
@@ -460,21 +835,47 @@ mod win {
         let root = std::path::absolute(&root)?;
 
         let root_h = HSTRING::from(root.as_os_str());
+        let mut unregistered = false;
         if let Ok(folder) = StorageFolder::GetFolderFromPathAsync(&root_h).and_then(|op| op.get())
             && let Ok(info) =
                 StorageProviderSyncRootManager::GetSyncRootInformationForFolder(&folder)
             && let Ok(id) = info.Id()
         {
             StorageProviderSyncRootManager::Unregister(&id)?;
-            println!("Unregistered Cloud Files sync root: {}", root.display());
-            return Ok(());
+            unregistered = true;
         }
-
-        let root_w = to_wide(root.as_os_str());
-        let hr = unsafe { CfUnregisterSyncRoot(root_w.as_ptr()) };
-        check_hr(hr, "CfUnregisterSyncRoot")?;
+        if !unregistered {
+            let root_w = to_wide(root.as_os_str());
+            let hr = unsafe { CfUnregisterSyncRoot(root_w.as_ptr()) };
+            check_hr(hr, "CfUnregisterSyncRoot")?;
+        }
+        clean_dehydrated_placeholders(&root);
+        unsafe {
+            SHChangeNotify(SHCNE_ASSOCCHANGED_I32, 0, ptr::null(), ptr::null());
+        }
         println!("Unregistered Cloud Files sync root: {}", root.display());
         Ok(())
+    }
+
+    /// Removes unhydrated cloud-only placeholders and empty placeholder folders
+    /// after unregistration, never touching hydrated/local files.
+    fn clean_dehydrated_placeholders(dir: &Path) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            let attrs = meta.file_attributes();
+            let p = entry.path();
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                clean_dehydrated_placeholders(&p);
+                let _ = fs::remove_dir(&p); // Only succeeds if empty
+            } else if (attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0 {
+                let _ = fs::remove_file(&p);
+            }
+        }
     }
 
     fn identity_str(info: &CF_CALLBACK_INFO) -> String {
@@ -500,8 +901,6 @@ mod win {
         let folder_id = identity_str(info);
         let ticket = OpTicket::from_info(info);
 
-        // Return immediately from cldapi's callback thread; execute network I/O
-        // and CfExecute asynchronously on a worker thread.
         std::thread::spawn(move || {
             fetch_placeholders_worker(api, folder_id, ticket);
         });
@@ -571,9 +970,6 @@ mod win {
 
                 let count = placeholders.len() as u32;
                 let op = ticket.op_info(CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS);
-                // CRITICAL: DISABLE_ON_DEMAND_POPULATION marks this directory as
-                // completely populated so Explorer does not re-trigger
-                // FETCH_PLACEHOLDERS on every subsequent directory query.
                 let pop_flags =
                     CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION;
                 let mut params = CF_OPERATION_PARAMETERS {
@@ -638,7 +1034,8 @@ mod win {
         while len < 4096 && unsafe { *image_ptr.add(len) } != 0 {
             len += 1;
         }
-        let path = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(image_ptr, len) });
+        let path =
+            String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(image_ptr, len) });
         let exe = path
             .rsplit(['\\', '/'])
             .next()
@@ -681,6 +1078,9 @@ mod win {
         });
     }
 
+    /// Pipelined multi-connection chunk downloader: fetches up to
+    /// `PARALLEL_STREAMS` 4 MiB chunks concurrently over gdirect's scanned GFE
+    /// route while writing chunks sequentially into `CfExecute`.
     fn fetch_data_worker(
         api: Api,
         file_id: String,
@@ -689,22 +1089,71 @@ mod win {
         total_len: u64,
         ticket: OpTicket,
     ) {
+        if total_len == 0 {
+            return;
+        }
+        let chunk_count = total_len.div_ceil(CHUNK_SIZE as u64) as usize;
+        let workers = chunk_count.min(PARALLEL_STREAMS);
+
+        type QueueState = (usize, BTreeMap<usize, Result<Vec<u8>>>, bool);
+        let shared: Arc<(Mutex<QueueState>, Condvar)> =
+            Arc::new((Mutex::new((0usize, BTreeMap::new(), false)), Condvar::new()));
+
+        for _ in 0..workers {
+            let shared_w = shared.clone();
+            let api_w = api.clone();
+            let id_w = file_id.clone();
+            std::thread::spawn(move || {
+                loop {
+                    let idx = {
+                        let (lock, cvar) = &*shared_w;
+                        let mut state = lock.lock().unwrap();
+                        while !state.2 && state.1.len() >= PARALLEL_STREAMS * 2 {
+                            state = cvar.wait(state).unwrap();
+                        }
+                        if state.2 || state.0 >= chunk_count {
+                            return;
+                        }
+                        let idx = state.0;
+                        state.0 += 1;
+                        idx
+                    };
+                    let chunk_offset = start + (idx as u64) * (CHUNK_SIZE as u64);
+                    let chunk_len =
+                        (total_len - (idx as u64) * (CHUNK_SIZE as u64)).min(CHUNK_SIZE as u64);
+                    let res = (|| -> Result<Vec<u8>> {
+                        let mut resp = api_w.download_range(&id_w, chunk_offset, chunk_len)?;
+                        let mut buf = Vec::with_capacity(chunk_len as usize);
+                        resp.read_to_end(&mut buf)?;
+                        ensure!(!buf.is_empty(), "empty chunk response");
+                        Ok(buf)
+                    })();
+                    let (lock, cvar) = &*shared_w;
+                    let mut state = lock.lock().unwrap();
+                    state.1.insert(idx, res);
+                    cvar.notify_all();
+                }
+            });
+        }
+
         let mut transferred: u64 = 0;
-
-        while transferred < total_len {
+        for expected_idx in 0..chunk_count {
+            let chunk_offset = start + (expected_idx as u64) * (CHUNK_SIZE as u64);
             let remaining = total_len - transferred;
-            let chunk_len = remaining.min(CHUNK_SIZE as u64);
-            let chunk_offset = start + transferred;
 
-            let result = (|| -> Result<Vec<u8>> {
-                let mut resp = api.download_range(&file_id, chunk_offset, chunk_len)?;
-                let mut buf = Vec::with_capacity(chunk_len as usize);
-                resp.read_to_end(&mut buf)?;
-                Ok(buf)
-            })();
+            let res = {
+                let (lock, cvar) = &*shared;
+                let mut state = lock.lock().unwrap();
+                while !state.1.contains_key(&expected_idx) {
+                    state = cvar.wait(state).unwrap();
+                }
+                let item = state.1.remove(&expected_idx).unwrap();
+                cvar.notify_all();
+                item
+            };
 
-            match result {
-                Ok(buf) if !buf.is_empty() => {
+            match res {
+                Ok(buf) => {
                     let actual_len = buf.len() as i64;
                     let op = ticket.op_info(CF_OPERATION_TYPE_TRANSFER_DATA);
                     let mut params = CF_OPERATION_PARAMETERS {
@@ -727,6 +1176,9 @@ mod win {
                             "cfapi: TransferData failed for {file_id} at {chunk_offset}: 0x{:08X}",
                             hr as u32
                         );
+                        let (lock, cvar) = &*shared;
+                        lock.lock().unwrap().2 = true;
+                        cvar.notify_all();
                         return;
                     }
                     transferred += buf.len() as u64;
@@ -741,13 +1193,11 @@ mod win {
                         )
                     };
                 }
-                Ok(_) => {
-                    eprintln!("cfapi: empty response for {file_id} at {chunk_offset}");
-                    fail_transfer_data(&ticket, chunk_offset as i64, remaining as i64);
-                    return;
-                }
                 Err(err) => {
                     eprintln!("cfapi: download_range({file_id}, {chunk_offset}) failed: {err:#}");
+                    let (lock, cvar) = &*shared;
+                    lock.lock().unwrap().2 = true;
+                    cvar.notify_all();
                     fail_transfer_data(&ticket, chunk_offset as i64, remaining as i64);
                     return;
                 }
@@ -797,7 +1247,7 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{active_path, run, start_background, stop_background, unregister};
+pub use win::{active_path, is_registered, run, start_background, stop_background, unregister};
 
 #[cfg(test)]
 mod tests {
