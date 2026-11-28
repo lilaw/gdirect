@@ -30,6 +30,14 @@ rm -rf "target/vendor/aria2-$version"
 tar -xf "$archive" -C target/vendor
 cd "target/vendor/aria2-$version"
 patch -p1 < "$root/vendor/aria2-$version.patch"
+# Compatibility with OpenSSL 4.x opaque ASN1_STRING and const X509_NAME* APIs.
+sed -i.bak \
+  -e 's/altName->d\.iPAddress->data/ASN1_STRING_get0_data(altName->d.iPAddress)/g' \
+  -e 's/altName->d\.iPAddress->length/ASN1_STRING_length(altName->d.iPAddress)/g' \
+  -e 's/X509_NAME\* subjectName = X509_get_subject_name/const X509_NAME* subjectName = X509_get_subject_name/g' \
+  -e 's/X509_NAME_ENTRY\* entry = X509_NAME_get_entry/const X509_NAME_ENTRY* entry = X509_NAME_get_entry/g' \
+  src/LibsslTLSSession.cc
+rm -f src/LibsslTLSSession.cc.bak
 cp "$root/vendor/gdirect_route.h" src/
 if [ "$(uname -s)" = Darwin ]; then
   openssl_prefix="${OPENSSL_PREFIX:-$(brew --prefix openssl@3)}"
