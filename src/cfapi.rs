@@ -244,7 +244,10 @@ mod win {
 
     const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB (4096-byte aligned for cfapi)
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const SHCNE_UPDATEDIR_I32: i32 = 0x0000_1000;
+    const SHCNE_UPDATEITEM_I32: i32 = 0x0000_2000;
     const SHCNE_ASSOCCHANGED_I32: i32 = 0x0800_0000;
+    const SHCNF_PATHW_U32: u32 = 0x0005;
     const STATUS_SUCCESS: NTSTATUS = 0;
     const STATUS_UNSUCCESSFUL: NTSTATUS = -1073741823; // 0xC0000001
 
@@ -614,6 +617,29 @@ mod win {
         }
     }
 
+    fn notify_shell_item(path: &Path) {
+        let item_w = to_wide(path.as_os_str());
+        unsafe {
+            SHChangeNotify(
+                SHCNE_UPDATEITEM_I32,
+                SHCNF_PATHW_U32,
+                item_w.as_ptr().cast(),
+                ptr::null(),
+            );
+        }
+        if let Some(parent) = path.parent() {
+            let dir_w = to_wide(parent.as_os_str());
+            unsafe {
+                SHChangeNotify(
+                    SHCNE_UPDATEDIR_I32,
+                    SHCNF_PATHW_U32,
+                    dir_w.as_ptr().cast(),
+                    ptr::null(),
+                );
+            }
+        }
+    }
+
     fn spawn_hydrate_file(path: PathBuf, inflight: &Arc<Mutex<HashSet<PathBuf>>>) {
         {
             let mut set = inflight.lock().unwrap();
@@ -658,6 +684,7 @@ mod win {
                 unsafe {
                     let _ = CloseHandle(h);
                 }
+                notify_shell_item(&path);
             }
             inflight_c.lock().unwrap().remove(&path);
         });
@@ -699,6 +726,7 @@ mod win {
             unsafe {
                 let _ = CloseHandle(h);
             }
+            notify_shell_item(path);
         }
     }
 
@@ -1342,14 +1370,19 @@ mod win {
                     } else {
                         0
                     };
-                    let _ = unsafe {
-                        CfReportProviderProgress(
-                            ticket.conn_key,
-                            ticket.transfer_key,
-                            progress_total as i64,
-                            progress_done as i64,
-                        )
-                    };
+                    // Only report intermediate progress; calling CfReportProviderProgress
+                    // *after* the final chunk's CfExecute completes leaves a stale 100%
+                    // progress bar in Explorer instead of flipping to the green checkmark.
+                    if progress_done < progress_total {
+                        let _ = unsafe {
+                            CfReportProviderProgress(
+                                ticket.conn_key,
+                                ticket.transfer_key,
+                                progress_total as i64,
+                                progress_done as i64,
+                            )
+                        };
+                    }
                     emit_progress(TransferEvent {
                         id: transfer_id,
                         file_id: file_id.clone(),
@@ -1387,7 +1420,13 @@ mod win {
             }
         }
 
-        let full_file = explicit || (start == 0 && start + transferred >= progress_total);
+        let full_file = explicit
+            || (progress_total > 0
+                && start + transferred >= progress_total
+                && (start == 0 || total_len > CHUNK_SIZE as u64));
+        if full_file {
+            notify_shell_item(&file_path);
+        }
         emit_progress(TransferEvent {
             id: transfer_id,
             file_id,
