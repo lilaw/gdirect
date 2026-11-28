@@ -32,7 +32,9 @@ windows = { version = "0.61", features = [
     "Foundation",
     "Security_Cryptography",
     "Storage",
+    "Storage_FileProperties",
     "Storage_Provider",
+    "Storage_Search",
     "Storage_Streams",
 ] }
 windows-sys = { version = "0.61", features = [
