@@ -358,16 +358,21 @@ impl Gdirect {
             return;
         }
         let path = self.settings.mount_path.clone();
+        let db_path = self.db_path.clone();
+        let account = self.account.clone();
         self.mount_busy = true;
         self.background(
             move || -> anyhow::Result<()> {
                 #[cfg(windows)]
                 {
+                    if let (Ok(db), Some(acc)) = (Store::open(&db_path), account.as_deref()) {
+                        let _ = db.unset(&Store::mount_key(acc));
+                    }
                     gdirect::cfapi::unregister(Some(&path))
                 }
                 #[cfg(not(windows))]
                 {
-                    let _ = path;
+                    let _ = (path, db_path, account);
                     Ok(())
                 }
             },
@@ -400,14 +405,15 @@ impl Gdirect {
         if self.mount.is_some() {
             self.background(
                 move || -> anyhow::Result<()> {
+                    let db = Store::open(&db_path)?;
                     #[cfg(windows)]
                     {
-                        let _ = db_path;
-                        gdirect::cfapi::stop_background(&account)
+                        let _ = db.unset(&Store::mount_key(&account));
+                        let _ = gdirect::cfapi::stop_background(&account);
+                        Ok(())
                     }
                     #[cfg(not(windows))]
                     {
-                        let db = Store::open(&db_path)?;
                         gdirect::mount::unmount(&db, Some(&account))
                     }
                 },
@@ -446,23 +452,26 @@ impl Gdirect {
                     // none, it falls back to the system network.
                     let (api, endpoints) = match gdirect::route::resolve(&db, pinned, None) {
                         Ok(direct) => (
-                            direct.api(db_path.clone(), Some(account))?,
+                            direct.api(db_path.clone(), Some(account.clone()))?,
                             direct.tunnel_endpoints(),
                         ),
                         Err(_) => (
-                            Api::new(db_path, Some(account), None, None, false)?,
+                            Api::new(db_path, Some(account.clone()), None, None, false)?,
                             Vec::new(),
                         ),
                     };
                     #[cfg(windows)]
                     {
                         let _ = (read_only, connections, endpoints);
-                        gdirect::cfapi::start_background(&api, Some(&path), thumbnails)?;
+                        let mounted_path =
+                            gdirect::cfapi::start_background(&api, Some(&path), thumbnails)?;
+                        let record = serde_json::json!({ "path": mounted_path });
+                        let _ = db.set(&Store::mount_key(&account), &record.to_string());
                         Ok(())
                     }
                     #[cfg(not(windows))]
                     {
-                        let _ = thumbnails;
+                        let _ = (&account, thumbnails);
                         gdirect::mount::run(&api, Some(&path), read_only, false, connections, endpoints)
                     }
                 },

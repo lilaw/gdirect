@@ -52,10 +52,17 @@ impl Gdirect {
                 self.pump(cx);
             }
             // A running job is cancelled first; its row must stay until it ends.
-            Action::RemoveDownload(id) => self
-                .queues
-                .downloads
-                .retain(|d| d.id != id || d.state == State::Running),
+            Action::RemoveDownload(id) => {
+                if let Some(job) = self.queues.download(id)
+                    && job.cfapi
+                    && let Some(cancel) = &job.cancel
+                {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                self.queues
+                    .downloads
+                    .retain(|d| d.id != id || d.state == State::Running);
+            }
             Action::CancelUpload(id) => {
                 if let Some(job) = self.queues.upload(id)
                     && let Some(cancel) = &job.cancel

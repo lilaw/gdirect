@@ -340,6 +340,28 @@ impl Queues {
         use gdirect::cfapi::TransferState;
         let job_id = (1u64 << 40) + ev.id;
         match ev.state {
+            TransferState::Queued => {
+                if !self.downloads.iter().any(|d| d.id == job_id) {
+                    self.downloads.push(Download {
+                        id: job_id,
+                        account: account.to_owned(),
+                        file: File {
+                            id: ev.file_id,
+                            name: ev.name,
+                            size: Some(ev.total.to_string()),
+                            ..File::default()
+                        },
+                        output: ev.path,
+                        export: None,
+                        size: Some(ev.total),
+                        state: State::Queued,
+                        stats: Stats::default(),
+                        started: None,
+                        cancel: Some(ev.cancel),
+                        cfapi: true,
+                    });
+                }
+            }
             TransferState::Running => {
                 let stats = Stats {
                     done: ev.done,

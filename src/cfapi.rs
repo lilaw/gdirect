@@ -19,8 +19,12 @@ use std::{
 static THUMBNAILS: AtomicBool = AtomicBool::new(false);
 static CONNECTIONS: AtomicU8 = AtomicU8::new(4);
 
+/// Maximum number of pinned files hydrated concurrently.
+pub const MAX_PARALLEL_FILES: usize = 5;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TransferState {
+    Queued,
     Running,
     /// Full file finished hydrating (`true`), or a partial range read finished (`false`).
     Done { full_file: bool },
@@ -75,17 +79,6 @@ pub fn connections() -> usize {
 pub(crate) fn next_transfer_id() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
-/// Controls whether background shell thumbnail/preview extractors (`dllhost.exe`,
-/// `prevhost.exe`, Windows Search indexers) are allowed to hydrate cloud-only
-/// placeholders. Takes effect immediately, even while mounted.
-pub fn set_thumbnails(enabled: bool) {
-    THUMBNAILS.store(enabled, Ordering::Relaxed);
-}
-
-pub fn thumbnails_enabled() -> bool {
-    THUMBNAILS.load(Ordering::Relaxed)
 }
 
 /// Replaces characters forbidden in Windows NTFS filenames and trims trailing
@@ -165,13 +158,14 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 #[cfg(windows)]
 mod win {
     use super::{
-        TransferEvent, TransferState, connections, emit_progress, next_transfer_id,
-        rfc3339_to_filetime, set_thumbnails, thumbnails_enabled, unique_windows_name,
+        MAX_PARALLEL_FILES, TransferEvent, TransferState, connections, emit_progress,
+        next_transfer_id, rfc3339_to_filetime, set_thumbnails, thumbnails_enabled,
+        unique_windows_name,
     };
     use crate::api::{Api, Query};
     use anyhow::{Context, Result, bail, ensure};
     use std::{
-        collections::{BTreeMap, HashMap, HashSet},
+        collections::{BTreeMap, HashMap, HashSet, VecDeque},
         ffi::OsStr,
         fs,
         io::Read,
@@ -204,7 +198,8 @@ mod win {
         Storage::{
             CloudFilters::{
                 CF_CALLBACK_FETCH_DATA_FLAG_EXPLICIT_HYDRATION, CF_CALLBACK_INFO,
-                CF_CALLBACK_PARAMETERS, CF_CALLBACK_REGISTRATION, CF_CALLBACK_TYPE_FETCH_DATA,
+                CF_CALLBACK_PARAMETERS, CF_CALLBACK_REGISTRATION,
+                CF_CALLBACK_TYPE_CANCEL_FETCH_DATA, CF_CALLBACK_TYPE_FETCH_DATA,
                 CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS, CF_CALLBACK_TYPE_NONE,
                 CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE, CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION,
                 CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH, CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO,
@@ -219,8 +214,8 @@ mod win {
                 CF_PIN_STATE_UNSPECIFIED, CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
                 CF_PLACEHOLDER_CREATE_INFO, CF_PLACEHOLDER_STATE_PARTIAL,
                 CF_PROVIDER_STATUS_DISCONNECTED, CF_PROVIDER_STATUS_IDLE,
-                CF_SET_IN_SYNC_FLAG_NONE, CF_SET_PIN_FLAG_NONE,
-                CfConnectSyncRoot, CfDehydratePlaceholder, CfDisconnectSyncRoot, CfExecute,
+                CF_SET_IN_SYNC_FLAG_NONE, CF_SET_PIN_FLAG_NONE, CfConnectSyncRoot,
+                CfDehydratePlaceholder, CfDisconnectSyncRoot, CfExecute,
                 CfGetPlaceholderStateFromAttributeTag, CfHydratePlaceholder,
                 CfReportProviderProgress, CfSetInSyncState, CfSetPinState, CfUnregisterSyncRoot,
                 CfUpdateSyncProviderStatus,
@@ -257,14 +252,342 @@ mod win {
         api: Api,
     }
 
+    /// Registry of active `fetch_data_worker` cancellation tokens so unpinning
+    /// a file in Explorer or `CF_CALLBACK_TYPE_CANCEL_FETCH_DATA` immediately
+    /// aborts in-flight HTTP Range streams.
+    #[derive(Default)]
+    struct RunningTransfers {
+        by_key: HashMap<(CF_CONNECTION_KEY, i64), (String, Arc<AtomicBool>)>,
+        by_path: HashMap<String, Vec<(u64, Arc<AtomicBool>)>>,
+    }
+
+    fn running_transfers() -> &'static Mutex<RunningTransfers> {
+        static REG: OnceLock<Mutex<RunningTransfers>> = OnceLock::new();
+        REG.get_or_init(|| Mutex::new(RunningTransfers::default()))
+    }
+
+    fn norm_key(path: &Path) -> String {
+        std::path::absolute(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .to_ascii_lowercase()
+    }
+
+    fn register_transfer(
+        conn_key: CF_CONNECTION_KEY,
+        transfer_key: i64,
+        transfer_id: u64,
+        path: &Path,
+        cancel: Arc<AtomicBool>,
+    ) {
+        let key = norm_key(path);
+        let mut reg = running_transfers().lock().unwrap();
+        reg.by_key
+            .insert((conn_key, transfer_key), (key.clone(), cancel.clone()));
+        reg.by_path
+            .entry(key)
+            .or_default()
+            .push((transfer_id, cancel));
+    }
+
+    fn unregister_transfer(
+        conn_key: CF_CONNECTION_KEY,
+        transfer_key: i64,
+        transfer_id: u64,
+        path: &Path,
+    ) {
+        let key = norm_key(path);
+        let mut reg = running_transfers().lock().unwrap();
+        reg.by_key.remove(&(conn_key, transfer_key));
+        if let Some(list) = reg.by_path.get_mut(&key) {
+            list.retain(|(id, _)| *id != transfer_id);
+            if list.is_empty() {
+                reg.by_path.remove(&key);
+            }
+        }
+    }
+
+    fn cancel_transfers_under(path: &Path, is_dir: bool) -> bool {
+        let target = norm_key(path);
+        let prefix = format!("{target}\\");
+        let reg = running_transfers().lock().unwrap();
+        let mut cancelled = false;
+        for (k, list) in &reg.by_path {
+            if *k == target || (is_dir && k.starts_with(&prefix)) {
+                for (_, flag) in list {
+                    flag.store(true, Ordering::SeqCst);
+                    cancelled = true;
+                }
+            }
+        }
+        cancelled
+    }
+
+    /// Bounded 5-worker hydration queue for "Always keep on this device" so
+    /// pinning many files or a whole folder runs at most `MAX_PARALLEL_FILES`
+    /// downloads concurrently and supports instant cancellation from Explorer or GUI.
+    struct QueuedPin {
+        id: u64,
+        path: PathBuf,
+        key: String,
+        size: u64,
+        cancel: Arc<AtomicBool>,
+    }
+
+    struct PinPoolState {
+        queue: VecDeque<QueuedPin>,
+        running: HashMap<String, Arc<AtomicBool>>,
+        stopped: bool,
+    }
+
+    struct PinPool {
+        inner: Arc<(Mutex<PinPoolState>, Condvar)>,
+    }
+
+    impl PinPool {
+        fn new() -> Self {
+            let inner = Arc::new((
+                Mutex::new(PinPoolState {
+                    queue: VecDeque::new(),
+                    running: HashMap::new(),
+                    stopped: false,
+                }),
+                Condvar::new(),
+            ));
+            for _ in 0..MAX_PARALLEL_FILES {
+                let shared = inner.clone();
+                std::thread::spawn(move || pin_worker_loop(shared));
+            }
+            Self { inner }
+        }
+
+        fn enqueue(&self, path: PathBuf, size: u64) {
+            let key = norm_key(&path);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let id = next_transfer_id();
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            {
+                let (lock, cvar) = &*self.inner;
+                let mut st = lock.lock().unwrap();
+                if st.stopped
+                    || st.running.contains_key(&key)
+                    || st.queue.iter().any(|q| q.key == key)
+                {
+                    return;
+                }
+                st.queue.push_back(QueuedPin {
+                    id,
+                    path: path.clone(),
+                    key,
+                    size,
+                    cancel: cancel.clone(),
+                });
+                cvar.notify_one();
+            }
+            emit_progress(TransferEvent {
+                id,
+                file_id: String::new(),
+                path,
+                name,
+                done: 0,
+                total: size,
+                speed: 0,
+                connections: 0,
+                state: TransferState::Queued,
+                cancel,
+            });
+        }
+
+        /// Cancels any queued or running pin-hydration matching `path` (or inside `path` if `is_dir`).
+        fn cancel(&self, path: &Path, is_dir: bool) -> bool {
+            let target = norm_key(path);
+            let prefix = format!("{target}\\");
+            let mut removed = Vec::new();
+            let mut hit_running = false;
+            {
+                let (lock, _) = &*self.inner;
+                let mut st = lock.lock().unwrap();
+                let mut i = 0;
+                while i < st.queue.len() {
+                    let matches = st.queue[i].key == target
+                        || (is_dir && st.queue[i].key.starts_with(&prefix));
+                    if matches {
+                        removed.push(st.queue.remove(i).unwrap());
+                    } else {
+                        i += 1;
+                    }
+                }
+                for (k, cancel) in &st.running {
+                    if *k == target || (is_dir && k.starts_with(&prefix)) {
+                        cancel.store(true, Ordering::SeqCst);
+                        hit_running = true;
+                    }
+                }
+            }
+            let hit_transfer = cancel_transfers_under(path, is_dir);
+            for q in &removed {
+                q.cancel.store(true, Ordering::SeqCst);
+                let name = q
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                emit_progress(TransferEvent {
+                    id: q.id,
+                    file_id: String::new(),
+                    path: q.path.clone(),
+                    name,
+                    done: 0,
+                    total: q.size,
+                    speed: 0,
+                    connections: 0,
+                    state: TransferState::Failed("Cancelled".into()),
+                    cancel: q.cancel.clone(),
+                });
+                notify_shell_item(&q.path);
+            }
+            !removed.is_empty() || hit_running || hit_transfer
+        }
+
+        fn shutdown(&self) {
+            let (lock, cvar) = &*self.inner;
+            let mut st = lock.lock().unwrap();
+            st.stopped = true;
+            for q in st.queue.drain(..) {
+                q.cancel.store(true, Ordering::SeqCst);
+            }
+            for cancel in st.running.values() {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            cvar.notify_all();
+        }
+    }
+
+    fn pin_worker_loop(shared: Arc<(Mutex<PinPoolState>, Condvar)>) {
+        loop {
+            let job = {
+                let (lock, cvar) = &*shared;
+                let mut st = lock.lock().unwrap();
+                while !st.stopped && st.queue.is_empty() {
+                    st = cvar.wait(st).unwrap();
+                }
+                if st.stopped {
+                    return;
+                }
+                let job = st.queue.pop_front().unwrap();
+                if job.cancel.load(Ordering::Relaxed) {
+                    let name = job
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    emit_progress(TransferEvent {
+                        id: job.id,
+                        file_id: String::new(),
+                        path: job.path,
+                        name,
+                        done: 0,
+                        total: job.size,
+                        speed: 0,
+                        connections: 0,
+                        state: TransferState::Failed("Cancelled".into()),
+                        cancel: job.cancel,
+                    });
+                    continue;
+                }
+                st.running.insert(job.key.clone(), job.cancel.clone());
+                job
+            };
+
+            // Remove the placeholder "Queued" row; `on_fetch_data` immediately
+            // replaces it with the live Running row carrying real chunk stats.
+            let name = job
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            emit_progress(TransferEvent {
+                id: job.id,
+                file_id: String::new(),
+                path: job.path.clone(),
+                name,
+                done: 0,
+                total: job.size,
+                speed: 0,
+                connections: 0,
+                state: TransferState::Failed("Cancelled".into()),
+                cancel: job.cancel.clone(),
+            });
+
+            // Re-verify the file is still pinned before starting network hydration.
+            let still_pinned = fs::symlink_metadata(&job.path)
+                .map(|m| {
+                    let a = m.file_attributes();
+                    (a & FILE_ATTRIBUTE_PINNED) != 0
+                        && (a & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0
+                })
+                .unwrap_or(false);
+
+            if still_pinned && !job.cancel.load(Ordering::Relaxed) {
+                let path_w = to_wide(job.path.as_os_str());
+                let h = unsafe {
+                    CreateFileW(
+                        path_w.as_ptr(),
+                        FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        ptr::null(),
+                        OPEN_EXISTING,
+                        0,
+                        ptr::null_mut(),
+                    )
+                };
+                if h != INVALID_HANDLE_VALUE && !h.is_null() {
+                    let hr = unsafe {
+                        CfHydratePlaceholder(h, 0, -1, CF_HYDRATE_FLAG_NONE, ptr::null_mut())
+                    };
+                    if hr >= 0 {
+                        let _ = unsafe {
+                            CfSetInSyncState(
+                                h,
+                                CF_IN_SYNC_STATE_IN_SYNC,
+                                CF_SET_IN_SYNC_FLAG_NONE,
+                                ptr::null_mut(),
+                            )
+                        };
+                    }
+                    unsafe {
+                        let _ = CloseHandle(h);
+                    }
+                    // If the user unpinned / clicked Free up space while it was
+                    // downloading, clean up partial data so it returns to cloud-only.
+                    if let Ok(meta) = fs::symlink_metadata(&job.path) {
+                        let a = meta.file_attributes();
+                        if (a & FILE_ATTRIBUTE_PINNED) == 0 {
+                            dehydrate_file(&job.path);
+                        }
+                    }
+                    notify_shell_item(&job.path);
+                }
+            }
+
+            let (lock, _) = &*shared;
+            lock.lock().unwrap().running.remove(&job.key);
+        }
+    }
+
     struct WatcherControl {
         stop: Arc<AtomicBool>,
         dir_handle: usize,
+        pool: Arc<PinPool>,
     }
 
     impl WatcherControl {
         fn stop(&self) {
             self.stop.store(true, Ordering::SeqCst);
+            self.pool.shutdown();
             if self.dir_handle != 0 {
                 unsafe {
                     let _ = CancelIoEx(self.dir_handle as HANDLE, ptr::null());
@@ -354,9 +677,6 @@ mod win {
         format!("gdirect!{sid}!{safe_acc}")
     }
 
-    /// Registers the directory with the Windows Shell (`SyncRootManager`) so
-    /// Explorer shows cloud status icons and right-click "Always keep on this
-    /// device" / "Free up space" menu items.
     fn register_shell_sync_root(root: &Path, account: &str) -> Result<()> {
         let root_h = HSTRING::from(root.as_os_str());
         let folder = StorageFolder::GetFolderFromPathAsync(&root_h)
@@ -400,12 +720,9 @@ mod win {
         Ok(())
     }
 
-    /// Watches the Sync Root for Explorer's "Always keep on this device"
-    /// (`FILE_ATTRIBUTE_PINNED`) and "Free up space" (`FILE_ATTRIBUTE_UNPINNED`)
-    /// attribute changes, calling `CfHydratePlaceholder` /
-    /// `CfDehydratePlaceholder` automatically.
     fn spawn_pin_watcher(root: PathBuf) -> WatcherControl {
         let stop = Arc::new(AtomicBool::new(false));
+        let pool = Arc::new(PinPool::new());
         let root_w = to_wide(root.as_os_str());
         let handle = unsafe {
             CreateFileW(
@@ -422,15 +739,15 @@ mod win {
             return WatcherControl {
                 stop,
                 dir_handle: 0,
+                pool,
             };
         }
         let handle_usize = handle as usize;
         let stop_thread = stop.clone();
+        let pool_thread = pool.clone();
 
         std::thread::spawn(move || {
-            let inflight: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
-            // Resume any files that were already pinned before this mount started.
-            scan_existing_pins(&root, &stop_thread, &inflight);
+            scan_existing_pins(&root, &stop_thread, &pool_thread);
 
             let mut buf = vec![0u64; 8192]; // 64 KiB aligned buffer
             while !stop_thread.load(Ordering::Relaxed) {
@@ -467,7 +784,7 @@ mod win {
                         std::slice::from_raw_parts(name_ptr, name_u16_len)
                     });
                     if !rel.is_empty() {
-                        handle_pin_change(root.join(rel), &stop_thread, &inflight);
+                        handle_pin_change(root.join(rel), &stop_thread, &pool_thread);
                     }
                     if entry.NextEntryOffset == 0 {
                         break;
@@ -483,17 +800,11 @@ mod win {
         WatcherControl {
             stop,
             dir_handle: handle_usize,
+            pool,
         }
     }
 
-    /// Walks already-populated local directories on startup (without triggering
-    /// cloud population of unvisited folders) to hydrate any files with pending
-    /// `FILE_ATTRIBUTE_PINNED`.
-    fn scan_existing_pins(
-        dir: &Path,
-        stop: &Arc<AtomicBool>,
-        inflight: &Arc<Mutex<HashSet<PathBuf>>>,
-    ) {
+    fn scan_existing_pins(dir: &Path, stop: &Arc<AtomicBool>, pool: &Arc<PinPool>) {
         if stop.load(Ordering::Relaxed) {
             return;
         }
@@ -511,12 +822,12 @@ mod win {
             let path = entry.path();
             if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
                 if (attrs & FILE_ATTRIBUTE_PINNED) != 0 {
-                    handle_pin_change(path, stop, inflight);
+                    handle_pin_change(path, stop, pool);
                 } else if is_dir_populated(&path) {
-                    scan_existing_pins(&path, stop, inflight);
+                    scan_existing_pins(&path, stop, pool);
                 }
             } else if (attrs & (FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED)) != 0 {
-                handle_pin_change(path, stop, inflight);
+                handle_pin_change(path, stop, pool);
             }
         }
     }
@@ -561,11 +872,7 @@ mod win {
         (state & CF_PLACEHOLDER_STATE_PARTIAL) == 0
     }
 
-    fn handle_pin_change(
-        path: PathBuf,
-        stop: &Arc<AtomicBool>,
-        inflight: &Arc<Mutex<HashSet<PathBuf>>>,
-    ) {
+    fn handle_pin_change(path: PathBuf, stop: &Arc<AtomicBool>, pool: &Arc<PinPool>) {
         let Ok(meta) = fs::symlink_metadata(&path) else {
             return;
         };
@@ -575,25 +882,30 @@ mod win {
         if (attrs & FILE_ATTRIBUTE_PINNED) != 0 {
             if is_dir {
                 let stop_c = stop.clone();
-                let inflight_c = inflight.clone();
+                let pool_c = pool.clone();
                 std::thread::spawn(move || {
-                    hydrate_folder_recursive(&path, &stop_c, &inflight_c);
+                    hydrate_folder_recursive(&path, &stop_c, &pool_c);
                 });
             } else if (attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0 {
-                spawn_hydrate_file(path, inflight);
+                pool.enqueue(path, meta.file_size());
             }
-        } else if !is_dir && (attrs & FILE_ATTRIBUTE_UNPINNED) != 0 {
-            std::thread::spawn(move || {
-                dehydrate_file(&path);
-            });
+        } else {
+            // Pin was cleared (unchecked "Always keep on this device" or clicked "Free up space"):
+            // immediately abort any queued or active download for this file/folder!
+            let was_active = pool.cancel(&path, is_dir);
+            if !is_dir && ((attrs & FILE_ATTRIBUTE_UNPINNED) != 0 || was_active) {
+                std::thread::spawn(move || {
+                    // Brief pause if a worker is unwinding so handle closes cleanly before dehydrate.
+                    if was_active {
+                        std::thread::sleep(Duration::from_millis(120));
+                    }
+                    dehydrate_file(&path);
+                });
+            }
         }
     }
 
-    fn hydrate_folder_recursive(
-        dir: &Path,
-        stop: &Arc<AtomicBool>,
-        inflight: &Arc<Mutex<HashSet<PathBuf>>>,
-    ) {
+    fn hydrate_folder_recursive(dir: &Path, stop: &Arc<AtomicBool>, pool: &Arc<PinPool>) {
         if stop.load(Ordering::Relaxed) {
             return;
         }
@@ -610,9 +922,9 @@ mod win {
             let attrs = meta.file_attributes();
             let path = entry.path();
             if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                hydrate_folder_recursive(&path, stop, inflight);
+                hydrate_folder_recursive(&path, stop, pool);
             } else if (attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0 {
-                spawn_hydrate_file(path, inflight);
+                pool.enqueue(path, meta.file_size());
             }
         }
     }
@@ -638,56 +950,6 @@ mod win {
                 );
             }
         }
-    }
-
-    fn spawn_hydrate_file(path: PathBuf, inflight: &Arc<Mutex<HashSet<PathBuf>>>) {
-        {
-            let mut set = inflight.lock().unwrap();
-            if !set.insert(path.clone()) {
-                return;
-            }
-        }
-        let inflight_c = inflight.clone();
-        std::thread::spawn(move || {
-            let path_w = to_wide(path.as_os_str());
-            let h = unsafe {
-                CreateFileW(
-                    path_w.as_ptr(),
-                    FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    ptr::null(),
-                    OPEN_EXISTING,
-                    0,
-                    ptr::null_mut(),
-                )
-            };
-            if h != INVALID_HANDLE_VALUE && !h.is_null() {
-                let hr = unsafe {
-                    CfHydratePlaceholder(h, 0, -1, CF_HYDRATE_FLAG_NONE, ptr::null_mut())
-                };
-                if hr >= 0 {
-                    let _ = unsafe {
-                        CfSetInSyncState(
-                            h,
-                            CF_IN_SYNC_STATE_IN_SYNC,
-                            CF_SET_IN_SYNC_FLAG_NONE,
-                            ptr::null_mut(),
-                        )
-                    };
-                } else {
-                    eprintln!(
-                        "cfapi: CfHydratePlaceholder({}) failed: 0x{:08X}",
-                        path.display(),
-                        hr as u32
-                    );
-                }
-                unsafe {
-                    let _ = CloseHandle(h);
-                }
-                notify_shell_item(&path);
-            }
-            inflight_c.lock().unwrap().remove(&path);
-        });
     }
 
     fn dehydrate_file(path: &Path) {
@@ -765,6 +1027,10 @@ mod win {
                 Callback: Some(on_fetch_data),
             },
             CF_CALLBACK_REGISTRATION {
+                Type: CF_CALLBACK_TYPE_CANCEL_FETCH_DATA,
+                Callback: Some(on_cancel_fetch_data),
+            },
+            CF_CALLBACK_REGISTRATION {
                 Type: CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE,
                 Callback: Some(on_notify_dehydrate),
             },
@@ -788,8 +1054,6 @@ mod win {
         };
         check_hr(hr, "CfConnectSyncRoot")?;
 
-        // Mark provider online and notify Windows Explorer so cloud badges and
-        // "Always keep on this device" context menus appear without restarting Explorer.
         let _ = unsafe { CfUpdateSyncProviderStatus(conn_key, CF_PROVIDER_STATUS_IDLE) };
         unsafe {
             SHChangeNotify(SHCNE_ASSOCCHANGED_I32, 0, ptr::null(), ptr::null());
@@ -804,10 +1068,9 @@ mod win {
     pub fn start_background(api: &Api, path: Option<&Path>, thumbnails: bool) -> Result<PathBuf> {
         set_thumbnails(thumbnails);
         let account = api.account.clone().context("run gdirect login first")?;
-        ensure!(
-            !active_mounts().lock().unwrap().contains_key(&account),
-            "{account} is already mounted"
-        );
+        if let Some(existing) = active_mounts().lock().unwrap().get(&account) {
+            return Ok(existing.path.clone());
+        }
         let (root, account, conn_key, ctx, watcher) = connect_sync_root(api, path)?;
         active_mounts().lock().unwrap().insert(
             account,
@@ -915,10 +1178,6 @@ mod win {
         Ok(())
     }
 
-    /// Unregisters a Windows Cloud Files sync root directory from both Explorer
-    /// (`StorageProviderSyncRootManager`) and the Cloud Filter driver, and
-    /// removes unhydrated 0-byte cloud placeholders while keeping any
-    /// offline-downloaded files intact.
     pub fn unregister(path: Option<&Path>) -> Result<()> {
         let root = path
             .map(Path::to_path_buf)
@@ -950,8 +1209,6 @@ mod win {
         Ok(())
     }
 
-    /// Removes unhydrated cloud-only placeholders and empty placeholder folders
-    /// after unregistration, never touching hydrated/local files.
     fn clean_dehydrated_placeholders(dir: &Path) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
@@ -964,7 +1221,7 @@ mod win {
             let p = entry.path();
             if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
                 clean_dehydrated_placeholders(&p);
-                let _ = fs::remove_dir(&p); // Only succeeds if empty
+                let _ = fs::remove_dir(&p);
             } else if (attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0 {
                 let _ = fs::remove_file(&p);
             }
@@ -1168,6 +1425,17 @@ mod win {
         )
     }
 
+    unsafe extern "system" fn on_cancel_fetch_data(
+        callback_info: *const CF_CALLBACK_INFO,
+        _callback_params: *const CF_CALLBACK_PARAMETERS,
+    ) {
+        let info = unsafe { &*callback_info };
+        let reg = running_transfers().lock().unwrap();
+        if let Some((_, cancel)) = reg.by_key.get(&(info.ConnectionKey, info.TransferKey)) {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
     unsafe extern "system" fn on_fetch_data(
         callback_info: *const CF_CALLBACK_INFO,
         callback_params: *const CF_CALLBACK_PARAMETERS,
@@ -1197,10 +1465,6 @@ mod win {
         });
     }
 
-    /// Pipelined multi-connection chunk downloader: fetches up to
-    /// `connections()` 4 MiB chunks concurrently over gdirect's scanned GFE
-    /// route while writing chunks sequentially into `CfExecute` and reporting
-    /// real-time progress to both Explorer and the desktop GUI.
     #[allow(clippy::too_many_arguments)]
     fn fetch_data_worker(
         api: Api,
@@ -1223,6 +1487,14 @@ mod win {
         let cancel = Arc::new(AtomicBool::new(false));
         let progress_total = file_size.max(start + total_len);
         let started_at = Instant::now();
+
+        register_transfer(
+            ticket.conn_key,
+            ticket.transfer_key,
+            transfer_id,
+            &file_path,
+            cancel.clone(),
+        );
 
         emit_progress(TransferEvent {
             id: transfer_id,
@@ -1273,7 +1545,17 @@ mod win {
                     let res = (|| -> Result<Vec<u8>> {
                         let mut resp = api_w.download_range(&id_w, chunk_offset, chunk_len)?;
                         let mut buf = Vec::with_capacity(chunk_len as usize);
-                        resp.read_to_end(&mut buf)?;
+                        let mut scratch = [0u8; 64 * 1024];
+                        loop {
+                            if cancel_w.load(Ordering::Relaxed) {
+                                bail!("Cancelled");
+                            }
+                            let n = resp.read(&mut scratch)?;
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&scratch[..n]);
+                        }
                         ensure!(!buf.is_empty(), "empty chunk response");
                         Ok(buf)
                     })();
@@ -1285,36 +1567,44 @@ mod win {
             });
         }
 
+        let finish_cleanup = |path: &Path| {
+            unregister_transfer(ticket.conn_key, ticket.transfer_key, transfer_id, path);
+        };
+
         let mut transferred: u64 = 0;
         for expected_idx in 0..chunk_count {
             let chunk_offset = start + (expected_idx as u64) * (CHUNK_SIZE as u64);
             let remaining = total_len - transferred;
 
-            if cancel.load(Ordering::Relaxed) {
-                let (lock, cvar) = &*shared;
-                lock.lock().unwrap().2 = true;
-                cvar.notify_all();
-                fail_transfer_data(&ticket, chunk_offset as i64, remaining as i64);
-                emit_progress(TransferEvent {
-                    id: transfer_id,
-                    file_id,
-                    path: file_path,
-                    name: file_name,
-                    done: start + transferred,
-                    total: progress_total,
-                    speed: 0,
-                    connections: workers as i32,
-                    state: TransferState::Failed("Cancelled".into()),
-                    cancel,
-                });
-                return;
-            }
-
             let res = {
                 let (lock, cvar) = &*shared;
                 let mut state = lock.lock().unwrap();
-                while !state.1.contains_key(&expected_idx) {
-                    state = cvar.wait(state).unwrap();
+                while !state.1.contains_key(&expected_idx) && !cancel.load(Ordering::Relaxed) {
+                    let (next_state, _) = cvar
+                        .wait_timeout(state, Duration::from_millis(100))
+                        .unwrap();
+                    state = next_state;
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    state.2 = true;
+                    cvar.notify_all();
+                    drop(state);
+                    fail_transfer_data(&ticket, chunk_offset as i64, remaining as i64);
+                    finish_cleanup(&file_path);
+                    notify_shell_item(&file_path);
+                    emit_progress(TransferEvent {
+                        id: transfer_id,
+                        file_id,
+                        path: file_path,
+                        name: file_name,
+                        done: start + transferred,
+                        total: progress_total,
+                        speed: 0,
+                        connections: workers as i32,
+                        state: TransferState::Failed("Cancelled".into()),
+                        cancel,
+                    });
+                    return;
                 }
                 let item = state.1.remove(&expected_idx).unwrap();
                 cvar.notify_all();
@@ -1348,6 +1638,8 @@ mod win {
                         let (lock, cvar) = &*shared;
                         lock.lock().unwrap().2 = true;
                         cvar.notify_all();
+                        finish_cleanup(&file_path);
+                        notify_shell_item(&file_path);
                         emit_progress(TransferEvent {
                             id: transfer_id,
                             file_id,
@@ -1370,9 +1662,6 @@ mod win {
                     } else {
                         0
                     };
-                    // Only report intermediate progress; calling CfReportProviderProgress
-                    // *after* the final chunk's CfExecute completes leaves a stale 100%
-                    // progress bar in Explorer instead of flipping to the green checkmark.
                     if progress_done < progress_total {
                         let _ = unsafe {
                             CfReportProviderProgress(
@@ -1398,11 +1687,16 @@ mod win {
                 }
                 Err(err) => {
                     let msg = format!("{err:#}");
-                    eprintln!("cfapi: download_range({file_id}, {chunk_offset}) failed: {msg}");
+                    let is_cancelled = cancel.load(Ordering::Relaxed) || msg.contains("Cancelled");
+                    if !is_cancelled {
+                        eprintln!("cfapi: download_range({file_id}, {chunk_offset}) failed: {msg}");
+                    }
                     let (lock, cvar) = &*shared;
                     lock.lock().unwrap().2 = true;
                     cvar.notify_all();
                     fail_transfer_data(&ticket, chunk_offset as i64, remaining as i64);
+                    finish_cleanup(&file_path);
+                    notify_shell_item(&file_path);
                     emit_progress(TransferEvent {
                         id: transfer_id,
                         file_id,
@@ -1412,7 +1706,11 @@ mod win {
                         total: progress_total,
                         speed: 0,
                         connections: workers as i32,
-                        state: TransferState::Failed(msg),
+                        state: TransferState::Failed(if is_cancelled {
+                            "Cancelled".into()
+                        } else {
+                            msg
+                        }),
                         cancel,
                     });
                     return;
@@ -1420,6 +1718,7 @@ mod win {
             }
         }
 
+        finish_cleanup(&file_path);
         let full_file = explicit
             || (progress_total > 0
                 && start + transferred >= progress_total

@@ -631,7 +631,14 @@ impl Gdirect {
         #[cfg(windows)]
         {
             self.mount = self.account.as_ref().and_then(|account| {
-                gdirect::cfapi::active_path(account).map(|path| MountInfo { path })
+                if let Some(path) = gdirect::cfapi::active_path(account) {
+                    return Some(MountInfo { path });
+                }
+                let raw = self.db.setting(&Store::mount_key(account)).ok().flatten()?;
+                let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+                Some(MountInfo {
+                    path: PathBuf::from(value["path"].as_str()?),
+                })
             });
         }
         #[cfg(not(windows))]
@@ -738,6 +745,7 @@ impl Gdirect {
                 match result {
                     Ok(api) => {
                         this.api = Some(api);
+                        this.restore_saved_mount(cx);
                         this.refresh(cx);
                         this.load_places(cx);
                         this.pump(cx);
@@ -756,6 +764,47 @@ impl Gdirect {
             },
         );
         cx.notify();
+    }
+
+    /// Reconnects a persisted Windows Cloud Files mount automatically after
+    /// launching the desktop client or switching accounts.
+    fn restore_saved_mount(&mut self, _cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        {
+            let (Some(account), Some(api)) = (self.account.clone(), self.api.clone()) else {
+                return;
+            };
+            if gdirect::cfapi::active_path(&account).is_some() {
+                return;
+            }
+            let Some(saved_path) = self
+                .db
+                .setting(&Store::mount_key(&account))
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .and_then(|v| v["path"].as_str().map(PathBuf::from))
+            else {
+                return;
+            };
+            let thumbnails = self.settings.thumbnails;
+            let db_path = self.db_path.clone();
+            self.background(
+                move || gdirect::cfapi::start_background(&api, Some(&saved_path), thumbnails),
+                move |this, result, cx| {
+                    if let Err(e) = result {
+                        if let Ok(db) = Store::open(&db_path) {
+                            let _ = db.unset(&Store::mount_key(&account));
+                        }
+                        this.reload_accounts();
+                        this.say(tf!("自动恢复挂载失败：{e:#}", "Couldn’t restore mount: {e:#}"), cx);
+                    } else {
+                        this.reload_accounts();
+                        cx.notify();
+                    }
+                },
+            );
+        }
     }
 
     /// The front end in use and its latency.
