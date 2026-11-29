@@ -41,6 +41,9 @@ pub struct Settings {
     /// Export Google documents as Office files instead of PDF.
     pub office: bool,
     pub md5: bool,
+    /// Buffer multi-threaded downloads in RAM (up to 512 MiB) and flush in
+    /// 64 MiB sequential blocks so USB flash drives never stall on random writes.
+    pub ram_buffer: bool,
     pub identity: Identity,
     pub ca_cert: Option<PathBuf>,
     /// A pinned front end (`--ip`); None picks the fastest.
@@ -85,6 +88,7 @@ impl Settings {
                 .clamp(1, 16),
             office: flag("office", false),
             md5: flag("md5", true),
+            ram_buffer: flag("ram_buffer", true),
             identity: match get("identity").as_deref() {
                 Some("forged") => Identity::Forged,
                 Some("none") => Identity::None,
@@ -127,6 +131,7 @@ impl Settings {
         );
         put("office", flag(self.office));
         put("md5", flag(self.md5));
+        put("ram_buffer", flag(self.ram_buffer));
         put(
             "identity",
             Some(

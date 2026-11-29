@@ -132,6 +132,7 @@ impl Upload {
 pub struct Options {
     pub connections: u8,
     pub md5: bool,
+    pub ram_buffer: bool,
     /// Explicit identity: see `settings::Identity::sni`.
     pub sni: Option<String>,
     pub ca_cert: Option<PathBuf>,
@@ -444,6 +445,10 @@ fn control(path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.aria2", path.display()))
 }
 
+fn ram_part(path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.part", path.display()))
+}
+
 /// Beside a partial download: the Drive id of the file it belongs to.
 fn owner(path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.gdirect", path.display()))
@@ -455,7 +460,7 @@ fn owner(path: &Path) -> PathBuf {
 /// as another file's partial download, gets a "name (n)" path.
 fn output_on_disk(path: &Path, md5: Option<&str>, file_id: &str) -> anyhow::Result<PathBuf> {
     let usable = |p: &Path| -> anyhow::Result<bool> {
-        Ok(if control(p).exists() {
+        Ok(if control(p).exists() || ram_part(p).exists() {
             std::fs::read_to_string(owner(p)).is_ok_and(|id| id == file_id)
         } else {
             !p.exists() || download::matches_md5(p, md5)?
@@ -505,31 +510,46 @@ pub fn run_download(
     anyhow::ensure!(!cancel.load(Ordering::Relaxed), t("已取消", "Cancelled"));
     // The API client may already have failed over; downloads follow it.
     let (ip, sni, backups) = api.route();
-    let existed = output.exists() && !control(&output).exists();
+    let existed = output.exists() && !control(&output).exists() && !ram_part(&output).exists();
     // Only a download that writes data can leave a partial file behind.
     if !existed {
         std::fs::write(owner(&output), &job.file.id).context(unwritable)?;
     }
-    let result = download::run(
-        download::Args {
-            file: job.file.id.clone(),
-            output: output.clone(),
-            ip,
-            sni: options.sni.clone().or(sni),
-            auto: options.sni.is_none(),
-            backups,
-            db: Some(api.db.clone()),
-            token: Some(token),
-            export: job.export.clone(),
-            md5,
-            connections: options.connections,
-            ca_cert: options.ca_cert.clone(),
-        },
-        Some(&mut download::Progress {
-            tx: progress,
-            cancel: cancel.clone(),
-        }),
-    );
+    let result = if options.ram_buffer && job.export.is_none() && job.size.is_some() {
+        download::run_ram_sequential(
+            api,
+            &job.file.id,
+            job.size.unwrap_or(0),
+            &output,
+            md5.as_deref(),
+            options.connections,
+            Some(&download::Progress {
+                tx: progress,
+                cancel: cancel.clone(),
+            }),
+        )
+    } else {
+        download::run(
+            download::Args {
+                file: job.file.id.clone(),
+                output: output.clone(),
+                ip,
+                sni: options.sni.clone().or(sni),
+                auto: options.sni.is_none(),
+                backups,
+                db: Some(api.db.clone()),
+                token: Some(token),
+                export: job.export.clone(),
+                md5: md5.clone(),
+                connections: options.connections,
+                ca_cert: options.ca_cert.clone(),
+            },
+            Some(&mut download::Progress {
+                tx: progress,
+                cancel: cancel.clone(),
+            }),
+        )
+    };
     anyhow::ensure!(
         !cancel.load(Ordering::Relaxed),
         t(

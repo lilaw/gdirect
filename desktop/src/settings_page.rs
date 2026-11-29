@@ -623,6 +623,29 @@ impl Gdirect {
                                 .into_any_element(),
                         ),
                     ),
+                    ui::setting_row(
+                        "memory",
+                        t("内存缓冲顺序写入（U盘加速）", "RAM-buffered sequential write (USB mode)"),
+                        Some(
+                            t(
+                                "默认开启：先在内存中并行缓存（最高 512 MB），再按 64 MB 连续大块顺序落盘，彻底消除写 U盘卡顿",
+                                "On by default: buffers up to 512 MB in RAM, then writes 64 MB sequential blocks so USB drives never stall",
+                            )
+                            .into(),
+                        ),
+                        Some(
+                            MaterialSwitch::new(
+                                "ram-buffer",
+                                t("内存缓冲顺序写入", "RAM-buffered sequential write"),
+                            )
+                            .checked(s.ram_buffer)
+                            .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                this.settings.ram_buffer = *on;
+                                this.save_settings(cx);
+                            }))
+                            .into_any_element(),
+                        ),
+                    ),
                 ])),
             )
             .child(

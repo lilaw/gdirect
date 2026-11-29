@@ -250,6 +250,8 @@ mod win {
     };
 
     const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB (4096-byte aligned for cfapi)
+    const MAX_RAM_CHUNKS: usize = 64; // 256 MiB in-RAM prefetch buffer per file
+    const COALESCE_CHUNKS: usize = 8; // 32 MiB sequential coalesced write block
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const SHCNE_UPDATEDIR_I32: i32 = 0x0000_1000;
     const SHCNE_UPDATEITEM_I32: i32 = 0x0000_2000;
@@ -1598,7 +1600,7 @@ mod win {
                         let mut state = lock.lock().unwrap();
                         while !state.2
                             && !cancel_w.load(Ordering::Relaxed)
-                            && state.1.len() >= max_streams * 2
+                            && state.1.len() >= MAX_RAM_CHUNKS
                         {
                             state = cvar.wait(state).unwrap();
                         }
@@ -1656,7 +1658,9 @@ mod win {
         };
 
         let mut transferred: u64 = 0;
-        for expected_idx in 0..chunk_count {
+        let mut coalesce_buf: Vec<u8> = Vec::new();
+        let mut expected_idx = 0usize;
+        while expected_idx < chunk_count {
             let chunk_offset = start + (expected_idx as u64) * (CHUNK_SIZE as u64);
             let remaining = total_len - transferred;
 
@@ -1690,14 +1694,44 @@ mod win {
                     });
                     return;
                 }
-                let item = state.1.remove(&expected_idx).unwrap();
+                let first = state.1.remove(&expected_idx).unwrap();
+                // Drain any additional contiguous completed chunks already in RAM
+                // (up to 32 MiB) so slow disks/USB receive large sequential writes!
+                let mut extra = Vec::new();
+                if first.is_ok() {
+                    let limit = (expected_idx + COALESCE_CHUNKS).min(chunk_count);
+                    let mut probe = expected_idx + 1;
+                    while probe < limit {
+                        if state.1.get(&probe).is_some_and(Result::is_ok) {
+                            extra.push(state.1.remove(&probe).unwrap().unwrap());
+                            probe += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
                 cvar.notify_all();
-                item
+                (first, extra)
             };
 
+            let (res, extra) = res;
+            let consumed_chunks = 1 + extra.len();
             match res {
-                Ok(buf) => {
-                    let actual_len = buf.len() as i64;
+                Ok(first_buf) => {
+                    let write_slice: &[u8] = if extra.is_empty() {
+                        &first_buf
+                    } else {
+                        coalesce_buf.clear();
+                        coalesce_buf.reserve(
+                            first_buf.len() + extra.iter().map(Vec::len).sum::<usize>(),
+                        );
+                        coalesce_buf.extend_from_slice(&first_buf);
+                        for b in &extra {
+                            coalesce_buf.extend_from_slice(b);
+                        }
+                        &coalesce_buf
+                    };
+                    let actual_len = write_slice.len() as i64;
                     let op = ticket.op_info(CF_OPERATION_TYPE_TRANSFER_DATA);
                     let mut params = CF_OPERATION_PARAMETERS {
                         ParamSize: (offset_of!(CF_OPERATION_PARAMETERS, Anonymous)
@@ -1707,7 +1741,7 @@ mod win {
                             TransferData: CF_OPERATION_PARAMETERS_0_0 {
                                 Flags: CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
                                 CompletionStatus: STATUS_SUCCESS,
-                                Buffer: buf.as_ptr().cast(),
+                                Buffer: write_slice.as_ptr().cast(),
                                 Offset: chunk_offset as i64,
                                 Length: actual_len,
                             },
@@ -1738,7 +1772,8 @@ mod win {
                         });
                         return;
                     }
-                    transferred += buf.len() as u64;
+                    transferred += write_slice.len() as u64;
+                    expected_idx += consumed_chunks;
                     let progress_done = (start + transferred).min(progress_total);
                     let elapsed = started_at.elapsed().as_secs_f64();
                     let speed = if elapsed > 0.05 {

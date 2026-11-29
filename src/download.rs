@@ -1,16 +1,18 @@
 use crate::drive;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
+    collections::BTreeMap,
     ffi::CString,
     fs,
-    io::Read,
+    io::{Read, Write},
     net::IpAddr,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::Sender,
     },
+    time::{Duration, Instant},
 };
 use url::Url;
 
@@ -332,6 +334,237 @@ pub fn run(mut args: Args, progress: Option<&mut Progress>) -> Result<()> {
         return Ok(());
     }
     unreachable!()
+}
+
+/// Downloads a Drive file using a bounded 512 MiB RAM buffer across parallel
+/// direct GFE Range streams, flushing to disk strictly in contiguous 64 MiB
+/// sequential blocks so USB flash drives never suffer random-write stalls.
+pub fn run_ram_sequential(
+    api: &crate::api::Api,
+    file_id: &str,
+    total_size: u64,
+    output: &Path,
+    expected_md5: Option<&str>,
+    connections: u8,
+    progress: Option<&Progress>,
+) -> Result<()> {
+    use md5::{Digest, Md5};
+
+    const CHUNK_BYTES: usize = 4 * 1024 * 1024; // 4 MiB network chunk
+    const FLUSH_CHUNKS: usize = 16; // 64 MiB sequential disk flush
+    const FLUSH_BYTES: u64 = (CHUNK_BYTES * FLUSH_CHUNKS) as u64;
+    const MAX_RAM_CHUNKS: usize = 128; // 512 MiB max RAM buffer
+
+    let part_path = PathBuf::from(format!("{}.part", output.display()));
+    if output.exists() && !part_path.exists() {
+        ensure!(
+            expected_md5.is_none() || matches_md5(output, expected_md5)?,
+            "output already exists; choose another path"
+        );
+        return Ok(());
+    }
+    if let Some(parent) = output.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if total_size == 0 {
+        fs::write(output, b"")?;
+        return Ok(());
+    }
+
+    let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+    let (resume_offset, mut part_file) = if existing_len > 0
+        && existing_len < total_size
+        && (existing_len & (FLUSH_BYTES - 1)) == 0
+    {
+            (
+                existing_len,
+                fs::OpenOptions::new().create(true).append(true).open(&part_path)?,
+            )
+        } else {
+            (0u64, fs::File::create(&part_path)?)
+        };
+
+    let remaining_total = total_size - resume_offset;
+    let chunk_count = remaining_total.div_ceil(CHUNK_BYTES as u64) as usize;
+    let max_streams = connections.clamp(1, 16) as usize;
+    let workers = chunk_count.min(max_streams);
+
+    let cancel = progress
+        .map(|p| p.cancel.clone())
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    let progress_tx = progress.map(|p| p.tx.clone());
+    let downloaded_bytes = Arc::new(AtomicU64::new(0));
+    let started_at = Instant::now();
+
+    type RamState = (usize, BTreeMap<usize, Result<Vec<u8>>>, bool);
+    let shared: Arc<(Mutex<RamState>, Condvar)> =
+        Arc::new((Mutex::new((0usize, BTreeMap::new(), false)), Condvar::new()));
+
+    for _ in 0..workers {
+        let shared_w = shared.clone();
+        let api_w = api.clone();
+        let id_w = file_id.to_owned();
+        let cancel_w = cancel.clone();
+        let dl_bytes = downloaded_bytes.clone();
+        let tx_w = progress_tx.clone();
+        std::thread::spawn(move || {
+            loop {
+                if cancel_w.load(Ordering::Relaxed) {
+                    return;
+                }
+                let idx = {
+                    let (lock, cvar) = &*shared_w;
+                    let mut st = lock.lock().unwrap();
+                    while !st.2
+                        && !cancel_w.load(Ordering::Relaxed)
+                        && st.1.len() >= MAX_RAM_CHUNKS
+                    {
+                        st = cvar.wait(st).unwrap();
+                    }
+                    if st.2 || cancel_w.load(Ordering::Relaxed) || st.0 >= chunk_count {
+                        return;
+                    }
+                    let idx = st.0;
+                    st.0 += 1;
+                    idx
+                };
+
+                let chunk_offset = resume_offset + (idx as u64) * (CHUNK_BYTES as u64);
+                let chunk_len =
+                    (remaining_total - (idx as u64) * (CHUNK_BYTES as u64)).min(CHUNK_BYTES as u64);
+
+                let mut attempt = 0u8;
+                let res = loop {
+                    attempt += 1;
+                    let one = (|| -> Result<Vec<u8>> {
+                        let mut resp = api_w.download_range(&id_w, chunk_offset, chunk_len)?;
+                        let mut buf = Vec::with_capacity(chunk_len as usize);
+                        let mut scratch = [0u8; 64 * 1024];
+                        loop {
+                            if cancel_w.load(Ordering::Relaxed) {
+                                bail!("Cancelled");
+                            }
+                            let n = resp.read(&mut scratch)?;
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&scratch[..n]);
+                        }
+                        ensure!(!buf.is_empty(), "empty chunk response");
+                        Ok(buf)
+                    })();
+                    match one {
+                        Ok(buf) => {
+                            let new_dl = dl_bytes.fetch_add(buf.len() as u64, Ordering::Relaxed)
+                                + buf.len() as u64;
+                            if let Some(tx) = &tx_w {
+                                let elapsed = started_at.elapsed().as_secs_f64();
+                                let speed = if elapsed > 0.05 {
+                                    (new_dl as f64 / elapsed) as u64
+                                } else {
+                                    0
+                                };
+                                let _ = tx.send(Stats {
+                                    done: (resume_offset + new_dl).min(total_size),
+                                    total: total_size,
+                                    speed,
+                                    connections: workers as i32,
+                                });
+                            }
+                            break Ok(buf);
+                        }
+                        Err(e) if cancel_w.load(Ordering::Relaxed) || attempt >= 3 => {
+                            break Err(e);
+                        }
+                        Err(_) => {
+                            std::thread::sleep(Duration::from_millis(300 * attempt as u64));
+                        }
+                    }
+                };
+
+                let (lock, cvar) = &*shared_w;
+                let mut st = lock.lock().unwrap();
+                st.1.insert(idx, res);
+                cvar.notify_all();
+            }
+        });
+    }
+
+    let mut hasher = (resume_offset == 0 && expected_md5.is_some()).then(Md5::new);
+    let mut flush_buf = Vec::with_capacity(FLUSH_BYTES as usize);
+    let mut next_idx = 0usize;
+
+    while next_idx < chunk_count {
+        let batch_end = (next_idx + FLUSH_CHUNKS).min(chunk_count);
+        flush_buf.clear();
+
+        for expected in next_idx..batch_end {
+            let item = {
+                let (lock, cvar) = &*shared;
+                let mut st = lock.lock().unwrap();
+                while !st.1.contains_key(&expected) && !cancel.load(Ordering::Relaxed) {
+                    let (next_st, _) = cvar
+                        .wait_timeout(st, Duration::from_millis(100))
+                        .unwrap();
+                    st = next_st;
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    st.2 = true;
+                    cvar.notify_all();
+                    bail!("Cancelled");
+                }
+                let item = st.1.remove(&expected).unwrap();
+                cvar.notify_all();
+                item
+            };
+            match item {
+                Ok(buf) => flush_buf.extend_from_slice(&buf),
+                Err(err) => {
+                    let (lock, cvar) = &*shared;
+                    lock.lock().unwrap().2 = true;
+                    cvar.notify_all();
+                    return Err(err);
+                }
+            }
+        }
+
+        // Single 64 MiB contiguous sequential write to disk/USB!
+        part_file
+            .write_all(&flush_buf)
+            .context("cannot write to the output file")?;
+        if let Some(h) = &mut hasher {
+            h.update(&flush_buf);
+        }
+        next_idx = batch_end;
+    }
+
+    part_file.sync_data()?;
+    drop(part_file);
+
+    if let Some(expected) = expected_md5 {
+        let ok = if let Some(h) = hasher {
+            let actual: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            actual.eq_ignore_ascii_case(expected)
+        } else {
+            matches_md5(&part_path, Some(expected))?
+        };
+        if !ok {
+            if output.exists() {
+                let _ = fs::remove_file(output);
+            }
+            fs::rename(&part_path, output)?;
+            bail!(
+                "MD5 does not match Drive's checksum; the file is kept at {} for inspection",
+                output.display()
+            );
+        }
+    }
+
+    if output.exists() {
+        fs::remove_file(output)?;
+    }
+    fs::rename(&part_path, output)?;
+    Ok(())
 }
 
 fn html_page(prefix: &[u8]) -> bool {

@@ -1322,6 +1322,7 @@ impl Gdirect {
         let options = transfers::Options {
             connections: self.settings.connections,
             md5: self.settings.md5,
+            ram_buffer: self.settings.ram_buffer,
             sni: match self.settings.identity {
                 crate::settings::Identity::Auto => None,
                 identity => identity.sni(),
