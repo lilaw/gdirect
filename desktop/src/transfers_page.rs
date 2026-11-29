@@ -46,6 +46,18 @@ impl Gdirect {
                 }
             }
             Action::ResumeDownload(id) => {
+                #[cfg(windows)]
+                if let Some(pos) = self
+                    .queues
+                    .downloads
+                    .iter()
+                    .position(|d| d.id == id && d.cfapi)
+                {
+                    let path = self.queues.downloads.remove(pos).output;
+                    gdirect::cfapi::retry_file(&path);
+                    cx.notify();
+                    return;
+                }
                 if let Some(job) = self.queues.download(id) {
                     job.state = State::Queued;
                 }
@@ -649,7 +661,28 @@ impl Gdirect {
                         .variant(ButtonVariant::Outlined)
                         .icon(Symbol::REFRESH)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            let n = this.queues.retry_failed();
+                            #[cfg(windows)]
+                            let cf_paths: Vec<std::path::PathBuf> = {
+                                let mut out = Vec::new();
+                                this.queues.downloads.retain(|d| {
+                                    if d.cfapi && matches!(d.state, State::Failed(_)) {
+                                        out.push(d.output.clone());
+                                        false
+                                    } else {
+                                        true
+                                    }
+                                });
+                                out
+                            };
+                            #[cfg(windows)]
+                            let cf_count = cf_paths
+                                .iter()
+                                .filter(|p| gdirect::cfapi::retry_file(p))
+                                .count();
+                            #[cfg(not(windows))]
+                            let cf_count = 0usize;
+
+                            let n = this.queues.retry_failed() + cf_count;
                             let s = if n == 1 { "" } else { "s" };
                             this.say(tf!("已重新排队 {n} 项", "Requeued {n} item{s}"), cx);
                             this.pump(cx);

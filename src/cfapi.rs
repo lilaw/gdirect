@@ -215,18 +215,19 @@ mod win {
                 CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE, CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION,
                 CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH, CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO,
                 CF_CONNECTION_KEY, CF_DEHYDRATE_FLAG_NONE, CF_FS_METADATA, CF_HYDRATE_FLAG_NONE,
-                CF_IN_SYNC_STATE_IN_SYNC, CF_OPERATION_ACK_DEHYDRATE_FLAG_NONE, CF_OPERATION_INFO,
+                CF_IN_SYNC_STATE_IN_SYNC, CF_IN_SYNC_STATE_NOT_IN_SYNC,
+                CF_OPERATION_ACK_DEHYDRATE_FLAG_NONE, CF_OPERATION_INFO,
                 CF_OPERATION_PARAMETERS, CF_OPERATION_PARAMETERS_0, CF_OPERATION_PARAMETERS_0_0,
                 CF_OPERATION_PARAMETERS_0_4, CF_OPERATION_PARAMETERS_0_5,
                 CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
                 CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION,
                 CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_NONE, CF_OPERATION_TYPE_ACK_DEHYDRATE,
                 CF_OPERATION_TYPE_TRANSFER_DATA, CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS,
-                CF_PIN_STATE_UNSPECIFIED, CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
-                CF_PLACEHOLDER_CREATE_INFO, CF_PLACEHOLDER_STATE_PARTIAL,
-                CF_PROVIDER_STATUS_DISCONNECTED, CF_PROVIDER_STATUS_IDLE,
-                CF_SET_IN_SYNC_FLAG_NONE, CF_SET_PIN_FLAG_NONE, CfConnectSyncRoot,
-                CfDehydratePlaceholder, CfDisconnectSyncRoot, CfExecute,
+                CF_PIN_STATE_PINNED, CF_PIN_STATE_UNSPECIFIED,
+                CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC, CF_PLACEHOLDER_CREATE_INFO,
+                CF_PLACEHOLDER_STATE_PARTIAL, CF_PROVIDER_STATUS_DISCONNECTED,
+                CF_PROVIDER_STATUS_IDLE, CF_SET_IN_SYNC_FLAG_NONE, CF_SET_PIN_FLAG_NONE,
+                CfConnectSyncRoot, CfDehydratePlaceholder, CfDisconnectSyncRoot, CfExecute,
                 CfGetPlaceholderStateFromAttributeTag, CfHydratePlaceholder,
                 CfReportProviderProgress, CfSetInSyncState, CfSetPinState, CfUnregisterSyncRoot,
                 CfUpdateSyncProviderStatus,
@@ -564,6 +565,19 @@ mod win {
                             CfSetInSyncState(
                                 h,
                                 CF_IN_SYNC_STATE_IN_SYNC,
+                                CF_SET_IN_SYNC_FLAG_NONE,
+                                ptr::null_mut(),
+                            )
+                        };
+                    } else if !job.cancel.load(Ordering::Relaxed) {
+                        // Mark NOT_IN_SYNC on failure so Explorer clears the progress
+                        // bar and displays a pending/unsynced indicator instead of a
+                        // misleading green checkmark; downloaded chunks remain on disk
+                        // for instant resume on retry.
+                        let _ = unsafe {
+                            CfSetInSyncState(
+                                h,
+                                CF_IN_SYNC_STATE_NOT_IN_SYNC,
                                 CF_SET_IN_SYNC_FLAG_NONE,
                                 ptr::null_mut(),
                             )
@@ -1111,6 +1125,51 @@ mod win {
         Ok(())
     }
 
+    /// Re-pins and re-queues a failed Cloud Files placeholder for resume
+    /// hydration (already-transferred 4 MiB chunks on disk are skipped by the OS).
+    pub fn retry_file(path: &Path) -> bool {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        let size = meta.file_size();
+        // Ensure PINNED is set on the file in case it wasn't.
+        let path_w = to_wide(path.as_os_str());
+        let h = unsafe {
+            CreateFileW(
+                path_w.as_ptr(),
+                FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ptr::null(),
+                OPEN_EXISTING,
+                0,
+                ptr::null_mut(),
+            )
+        };
+        if h != INVALID_HANDLE_VALUE && !h.is_null() {
+            let _ = unsafe {
+                CfSetPinState(
+                    h,
+                    CF_PIN_STATE_PINNED,
+                    CF_SET_PIN_FLAG_NONE,
+                    ptr::null_mut(),
+                )
+            };
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+        let target = norm_key(path);
+        let mounts = active_mounts().lock().unwrap();
+        for m in mounts.values() {
+            let root_prefix = format!("{}\\", norm_key(&m.path));
+            if target.starts_with(&root_prefix) {
+                m.watcher.pool.enqueue(path.to_path_buf(), size);
+                return true;
+            }
+        }
+        false
+    }
+
     /// Returns the mounted sync root path for `account`, if currently active.
     pub fn active_path(account: &str) -> Option<PathBuf> {
         active_mounts()
@@ -1553,23 +1612,37 @@ mod win {
                     let chunk_offset = start + (idx as u64) * (CHUNK_SIZE as u64);
                     let chunk_len =
                         (total_len - (idx as u64) * (CHUNK_SIZE as u64)).min(CHUNK_SIZE as u64);
-                    let res = (|| -> Result<Vec<u8>> {
-                        let mut resp = api_w.download_range(&id_w, chunk_offset, chunk_len)?;
-                        let mut buf = Vec::with_capacity(chunk_len as usize);
-                        let mut scratch = [0u8; 64 * 1024];
-                        loop {
-                            if cancel_w.load(Ordering::Relaxed) {
-                                bail!("Cancelled");
+                    // Retry transient mid-stream drops up to 3 times before failing.
+                    let mut attempt = 0u8;
+                    let res = loop {
+                        attempt += 1;
+                        let one = (|| -> Result<Vec<u8>> {
+                            let mut resp = api_w.download_range(&id_w, chunk_offset, chunk_len)?;
+                            let mut buf = Vec::with_capacity(chunk_len as usize);
+                            let mut scratch = [0u8; 64 * 1024];
+                            loop {
+                                if cancel_w.load(Ordering::Relaxed) {
+                                    bail!("Cancelled");
+                                }
+                                let n = resp.read(&mut scratch)?;
+                                if n == 0 {
+                                    break;
+                                }
+                                buf.extend_from_slice(&scratch[..n]);
                             }
-                            let n = resp.read(&mut scratch)?;
-                            if n == 0 {
-                                break;
+                            ensure!(!buf.is_empty(), "empty chunk response");
+                            Ok(buf)
+                        })();
+                        match one {
+                            Ok(buf) => break Ok(buf),
+                            Err(e) if cancel_w.load(Ordering::Relaxed) || attempt >= 3 => {
+                                break Err(e);
                             }
-                            buf.extend_from_slice(&scratch[..n]);
+                            Err(_) => {
+                                std::thread::sleep(Duration::from_millis(300 * attempt as u64));
+                            }
                         }
-                        ensure!(!buf.is_empty(), "empty chunk response");
-                        Ok(buf)
-                    })();
+                    };
                     let (lock, cvar) = &*shared_w;
                     let mut state = lock.lock().unwrap();
                     state.1.insert(idx, res);
@@ -1793,7 +1866,9 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{active_path, is_registered, run, start_background, stop_background, unregister};
+pub use win::{
+    active_path, is_registered, retry_file, run, start_background, stop_background, unregister,
+};
 
 #[cfg(test)]
 mod tests {
