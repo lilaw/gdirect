@@ -19,6 +19,17 @@ use std::{
 static THUMBNAILS: AtomicBool = AtomicBool::new(false);
 static CONNECTIONS: AtomicU8 = AtomicU8::new(4);
 
+/// Controls whether background shell thumbnail/preview extractors (`dllhost.exe`,
+/// `prevhost.exe`, Windows Search indexers) are allowed to hydrate cloud-only
+/// placeholders. Takes effect immediately, even while mounted.
+pub fn set_thumbnails(enabled: bool) {
+    THUMBNAILS.store(enabled, Ordering::Relaxed);
+}
+
+pub fn thumbnails_enabled() -> bool {
+    THUMBNAILS.load(Ordering::Relaxed)
+}
+
 /// Maximum number of pinned files hydrated concurrently.
 pub const MAX_PARALLEL_FILES: usize = 5;
 
