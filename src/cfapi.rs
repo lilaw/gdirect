@@ -335,6 +335,7 @@ mod win {
         by_key: HashMap<String, String>,
         populated_dirs: HashSet<String>,
         suppressed: HashMap<String, Instant>,
+        suppressed_trees: HashMap<String, Instant>,
     }
 
     impl SyncIndex {
@@ -345,6 +346,7 @@ mod win {
                 by_key: HashMap::new(),
                 populated_dirs: HashSet::new(),
                 suppressed: HashMap::new(),
+                suppressed_trees: HashMap::new(),
             }
         }
 
@@ -353,17 +355,22 @@ mod win {
                 .insert(norm_key(path), Instant::now() + duration);
         }
 
+        fn suppress_tree(&mut self, path: &Path, duration: Duration) {
+            self.suppressed_trees
+                .insert(norm_key(path), Instant::now() + duration);
+        }
+
         fn is_suppressed(&mut self, path: &Path) -> bool {
             let now = Instant::now();
             self.suppressed.retain(|_, until| *until > now);
+            self.suppressed_trees.retain(|_, until| *until > now);
             let key = norm_key(path);
-            if self.suppressed.contains_key(&key) {
+            if self.suppressed.contains_key(&key) || self.suppressed_trees.contains_key(&key) {
                 return true;
             }
-            // Also check if an ancestor directory is suppressed (e.g. during recursive remove/populate).
             let mut cur = path.parent();
             while let Some(p) = cur {
-                if self.suppressed.contains_key(&norm_key(p)) {
+                if self.suppressed_trees.contains_key(&norm_key(p)) {
                     return true;
                 }
                 cur = p.parent();
@@ -486,6 +493,13 @@ mod win {
 
         fn suppress(&self, path: &Path) {
             self.index.lock().unwrap().suppress(path, SUPPRESS_WINDOW);
+        }
+
+        fn suppress_tree(&self, path: &Path) {
+            self.index
+                .lock()
+                .unwrap()
+                .suppress_tree(path, SUPPRESS_WINDOW);
         }
 
         fn is_suppressed(&self, path: &Path) -> bool {
@@ -1553,10 +1567,11 @@ mod win {
     #[allow(clippy::permissions_set_readonly_false)]
     fn remove_local_entry_quietly(sync: &Arc<SyncEngine>, pool: &Arc<PinPool>, path: &Path, is_dir: bool) {
         pool.cancel(path, is_dir);
-        sync.suppress(path);
         if is_dir {
+            sync.suppress_tree(path);
             let _ = fs::remove_dir_all(path);
         } else {
+            sync.suppress(path);
             if let Ok(meta) = fs::symlink_metadata(path)
                 && (meta.file_attributes() & FILE_ATTRIBUTE_READONLY) != 0
             {
