@@ -42,6 +42,107 @@ const ROW_HEIGHT: f32 = 58.;
 const TILE_MIN: f32 = 176.;
 const GRID_GAP: f32 = 12.;
 const GRID_PAD: f32 = 16.;
+/// Pointer distance before a left-drag turns into a marquee selection box.
+const MARQUEE_THRESHOLD: f32 = 5.;
+/// Distance from the top/bottom viewport edge that auto-scrolls during drag-select.
+const MARQUEE_EDGE_ZONE: f32 = 36.;
+const MARQUEE_EDGE_STEP: f32 = 18.;
+
+/// Active mouse drag-to-select (marquee / rubber-band) state.
+#[derive(Clone, Debug)]
+pub struct Marquee {
+    pub grid: bool,
+    pub origin_local: Point<Pixels>,
+    pub origin_content: Point<Pixels>,
+    pub current_local: Point<Pixels>,
+    pub active: bool,
+    pub additive: bool,
+    pub base_selected: Vec<String>,
+}
+
+/// Returns list row indices whose vertical span overlaps `[y0, y1]` in content coordinates.
+fn marquee_list_indices(count: usize, row_h: f32, y0: f32, y1: f32) -> Vec<usize> {
+    if count == 0 || row_h <= 0. {
+        return Vec::new();
+    }
+    let top = y0.min(y1);
+    let bottom = y0.max(y1);
+    if bottom < 0. {
+        return Vec::new();
+    }
+    let first = (top.max(0.) / row_h).floor() as usize;
+    let last = ((bottom / row_h).floor() as usize).min(count - 1);
+    if first > last {
+        Vec::new()
+    } else {
+        (first..=last).collect()
+    }
+}
+
+/// Returns grid tile indices whose 2D bounding box intersects `(x0, y0)..(x1, y1)` in content coordinates.
+#[allow(clippy::too_many_arguments)]
+fn marquee_grid_indices(
+    count: usize,
+    columns: usize,
+    origin_x: f32,
+    origin_y: f32,
+    tile_w: f32,
+    tile_h: f32,
+    gap: f32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+) -> Vec<usize> {
+    if count == 0 || columns == 0 || tile_w <= 0. || tile_h <= 0. {
+        return Vec::new();
+    }
+    let left = x0.min(x1);
+    let right = x0.max(x1);
+    let top = y0.min(y1);
+    let bottom = y0.max(y1);
+    let mut hits = Vec::new();
+    for ix in 0..count {
+        let col = ix % columns;
+        let row = ix / columns;
+        let tx0 = origin_x + col as f32 * (tile_w + gap);
+        let tx1 = tx0 + tile_w;
+        let ty0 = origin_y + row as f32 * (tile_h + gap);
+        let ty1 = ty0 + tile_h;
+        if tx0 <= right && tx1 >= left && ty0 <= bottom && ty1 >= top {
+            hits.push(ix);
+        }
+    }
+    hits
+}
+
+/// Combines marquee-hit indices with the prior selection when `additive` (`Ctrl`/`Shift`) is held.
+fn combine_marquee_selection(
+    all_ids: &[String],
+    hits: &[usize],
+    additive: bool,
+    base: &[String],
+) -> Vec<String> {
+    if !additive {
+        return hits
+            .iter()
+            .filter_map(|&ix| all_ids.get(ix).cloned())
+            .collect();
+    }
+    let mut out: Vec<String> = base
+        .iter()
+        .filter(|id| all_ids.contains(id))
+        .cloned()
+        .collect();
+    for &ix in hits {
+        if let Some(id) = all_ids.get(ix)
+            && !out.contains(id)
+        {
+            out.push(id.clone());
+        }
+    }
+    out
+}
 
 /// A count with its unit: `{n}{zh}` in Chinese, "1 file" or "3 files" in English.
 fn count(n: usize, zh: &str, one: &str, many: &str) -> String {
@@ -570,6 +671,8 @@ impl Gdirect {
         self.selected.clear();
         self.cursor = None;
         self.anchor = None;
+        self.marquee = None;
+        self.suppress_click = false;
         self.pending_select.clear();
         self.cursor_first = false;
         self.list_error = None;
@@ -689,6 +792,9 @@ impl Gdirect {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if std::mem::take(&mut self.suppress_click) {
+            return;
+        }
         window.focus(&self.files_focus, cx);
         self.keyboard_cursor = false;
         self.keyboard_open = false;
@@ -720,6 +826,265 @@ impl Gdirect {
         }
         self.cursor = Some(id);
         cx.notify();
+    }
+
+    /// Selects every item currently shown in the listing.
+    fn select_all_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self.shown().iter().map(|f| f.id.clone()).collect();
+        if ids.is_empty() {
+            return;
+        }
+        self.anchor = ids.first().cloned();
+        self.cursor = ids.last().cloned();
+        self.selected = ids;
+        window.focus(&self.files_focus, cx);
+        cx.notify();
+    }
+
+    fn listing_scroll_offset(&self, grid: bool) -> Point<Pixels> {
+        if grid {
+            self.grid_scroll.offset()
+        } else {
+            self.rows.0.borrow().base_handle.offset()
+        }
+    }
+
+    fn begin_marquee(
+        &mut self,
+        grid: bool,
+        origin_local: Point<Pixels>,
+        additive: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.suppress_click = false;
+        let scroll = self.listing_scroll_offset(grid);
+        let origin_content = point(origin_local.x - scroll.x, origin_local.y - scroll.y);
+        self.marquee = Some(Marquee {
+            grid,
+            origin_local,
+            origin_content,
+            current_local: origin_local,
+            active: false,
+            additive,
+            base_selected: if additive {
+                self.selected.clone()
+            } else {
+                Vec::new()
+            },
+        });
+        cx.notify();
+    }
+
+    fn update_marquee(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        window_pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut m) = self.marquee.clone() else {
+            return;
+        };
+        let raw_local = window_pos - bounds.origin;
+        let clamped_x = raw_local.x.max(px(0.)).min(bounds.size.width);
+        let clamped_y = raw_local.y.max(px(0.)).min(bounds.size.height);
+        m.current_local = point(clamped_x, clamped_y);
+
+        if !m.active {
+            let dx = f32::from(m.current_local.x - m.origin_local.x).abs();
+            let dy = f32::from(m.current_local.y - m.origin_local.y).abs();
+            if dx < MARQUEE_THRESHOLD && dy < MARQUEE_THRESHOLD {
+                self.marquee = Some(m);
+                return;
+            }
+            m.active = true;
+            self.suppress_click = true;
+            self.keyboard_cursor = false;
+            window.focus(&self.files_focus, cx);
+        }
+
+        // Auto-scroll gently when dragging near the top or bottom viewport edge.
+        let view_h = f32::from(bounds.size.height);
+        let local_y = f32::from(raw_local.y);
+        let scroll_delta = if local_y < MARQUEE_EDGE_ZONE {
+            MARQUEE_EDGE_STEP
+        } else if local_y > view_h - MARQUEE_EDGE_ZONE {
+            -MARQUEE_EDGE_STEP
+        } else {
+            0.
+        };
+        if scroll_delta != 0. {
+            if m.grid {
+                let offset = self.grid_scroll.offset();
+                let max_y = f32::from(self.grid_scroll.max_offset().y);
+                let next_y = (f32::from(offset.y) + scroll_delta).clamp(-max_y, 0.);
+                self.grid_scroll.set_offset(point(offset.x, px(next_y)));
+            } else {
+                let base = &self.rows.0.borrow().base_handle;
+                let offset = base.offset();
+                let max_y = f32::from(base.max_offset().y);
+                let next_y = (f32::from(offset.y) + scroll_delta).clamp(-max_y, 0.);
+                base.set_offset(point(offset.x, px(next_y)));
+            }
+        }
+
+        let scroll = self.listing_scroll_offset(m.grid);
+        let x0 = f32::from(m.origin_content.x);
+        let y0 = f32::from(m.origin_content.y);
+        let x1 = f32::from(m.current_local.x - scroll.x);
+        let y1 = f32::from(m.current_local.y - scroll.y);
+        let rem_size = window.rem_size();
+        let all_ids: Vec<String> = self.shown().iter().map(|f| f.id.clone()).collect();
+
+        let hits = if !m.grid {
+            let row_h = f32::from(rem(ROW_HEIGHT).to_pixels(rem_size));
+            marquee_list_indices(all_ids.len(), row_h, y0, y1)
+        } else {
+            let scroller = &self.grid_scroll;
+            let columns = self.grid_columns().max(1) as usize;
+            let rows = all_ids.len().div_ceil(columns).max(1);
+            let gap = f32::from(rem(GRID_GAP).to_pixels(rem_size));
+            let pad = f32::from(rem(GRID_PAD).to_pixels(rem_size));
+            let grid_bounds = (0..scroller.children_count())
+                .filter_map(|i| scroller.bounds_for_item(i))
+                .max_by(|a, b| {
+                    a.size
+                        .height
+                        .partial_cmp(&b.size.height)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            let (origin_x, origin_y, tile_w, tile_h) = if let Some(grid) = grid_bounds {
+                let view = scroller.bounds();
+                let ox = f32::from(grid.origin.x - view.origin.x);
+                let oy = f32::from(grid.origin.y - view.origin.y);
+                let tw = (f32::from(grid.size.width) - gap * (columns.saturating_sub(1)) as f32)
+                    / columns as f32;
+                let th = (f32::from(grid.size.height) - gap * (rows.saturating_sub(1)) as f32)
+                    / rows as f32;
+                (ox, oy, tw, th)
+            } else {
+                let avail_w = (f32::from(bounds.size.width) - 2. * pad).max(1.);
+                let tw = (avail_w - gap * (columns.saturating_sub(1)) as f32) / columns as f32;
+                let th = f32::from(rem(184.).to_pixels(rem_size));
+                (pad, 0., tw, th)
+            };
+            marquee_grid_indices(
+                all_ids.len(),
+                columns,
+                origin_x,
+                origin_y,
+                tile_w,
+                tile_h,
+                gap,
+                x0,
+                y0,
+                x1,
+                y1,
+            )
+        };
+
+        let next_selected = combine_marquee_selection(&all_ids, &hits, m.additive, &m.base_selected);
+        if let Some(first) = next_selected.first() {
+            self.anchor = Some(first.clone());
+        }
+        if let Some(last) = next_selected.last() {
+            self.cursor = Some(last.clone());
+        }
+        self.selected = next_selected;
+        self.marquee = Some(m);
+        cx.notify();
+    }
+
+    fn finish_marquee(&mut self, cx: &mut Context<Self>) {
+        if let Some(m) = self.marquee.take() {
+            if m.active {
+                self.suppress_click = true;
+            }
+            cx.notify();
+        }
+    }
+
+    /// Transparent mouse-capture canvas and visible translucent marquee box
+    /// layered over the Files list or grid.
+    fn render_marquee_layer(&self, grid: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        let capture = canvas(
+            |bounds, window, _| (bounds, window.insert_hitbox(bounds, HitboxBehavior::Normal)),
+            move |_, (bounds, hitbox): (Bounds<Pixels>, Hitbox), window, _| {
+                let v_down = view.clone();
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                    if phase.bubble()
+                        && event.button == MouseButton::Left
+                        && hitbox.is_hovered(window)
+                    {
+                        let additive = event.modifiers.secondary(cx) || event.modifiers.shift;
+                        let local = event.position - bounds.origin;
+                        let _ = v_down.update(cx, |this, cx| {
+                            this.begin_marquee(grid, local, additive, cx);
+                        });
+                    }
+                });
+                let v_move = view.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if !phase.bubble() {
+                        return;
+                    }
+                    let pos = event.position;
+                    let held = event.pressed_button == Some(MouseButton::Left);
+                    let _ = v_move.update(cx, |this, cx| {
+                        if this.marquee.as_ref().is_some_and(|m| m.grid == grid) {
+                            if held {
+                                this.update_marquee(bounds, pos, window, cx);
+                            } else {
+                                this.finish_marquee(cx);
+                            }
+                        }
+                    });
+                });
+                let v_up = view.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                    if phase.bubble() && event.button == MouseButton::Left {
+                        let _ = v_up.update(cx, |this, cx| {
+                            if this.marquee.as_ref().is_some_and(|m| m.grid == grid) {
+                                this.finish_marquee(cx);
+                            }
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+
+        let rect = self.marquee.as_ref().filter(|m| m.active && m.grid == grid).map(|m| {
+            let scroll = self.listing_scroll_offset(grid);
+            let start_x = m.origin_content.x + scroll.x;
+            let start_y = m.origin_content.y + scroll.y;
+            let left = start_x.min(m.current_local.x).max(px(0.));
+            let top = start_y.min(m.current_local.y).max(px(0.));
+            let right = start_x.max(m.current_local.x);
+            let bottom = start_y.max(m.current_local.y);
+            div()
+                .absolute()
+                .left(left)
+                .top(top)
+                .w((right - left).max(px(1.)))
+                .h((bottom - top).max(px(1.)))
+                .bg(color(ColorRole::ON_SURFACE).opacity(0.10))
+                .border_1()
+                .border_color(color(ColorRole::OUTLINE).opacity(0.6))
+                .rounded(rem(2.))
+        });
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(capture)
+            .children(rect)
     }
 
     /// Selects the shown rows from `from` to `to`, both included.
@@ -2553,6 +2918,7 @@ impl Gdirect {
 
     fn render_selection(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let picked = self.picked();
+        let total_shown = self.shown().len();
         // The count in the interface's face, the name in user content's.
         let named = picked.len() == 1 && self.content_width() >= 600.;
         let label = match picked.as_slice() {
@@ -2624,6 +2990,16 @@ impl Gdirect {
                 label
             })
             .when(!named, |d| d.child(div().flex_1()))
+            .when(picked.len() < total_shown, |d| {
+                d.child(
+                    MaterialButton::new("select-all")
+                        .variant(ButtonVariant::Text)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.select_all_shown(window, cx);
+                        }))
+                        .child(t("全选", "Select all")),
+                )
+            })
             // The bar keeps the same actions whatever is selected, those
             // that do not apply disabled, so none moves under the pointer.
             .when(in_trash, |d| {
@@ -2959,42 +3335,64 @@ impl Gdirect {
             .child(background)
             .child(header)
             .child(
-                uniform_list(
-                    "rows",
-                    count + more + SPACER_ROWS,
-                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                        // Nearing the end fetches the next page, unless it just failed.
-                        if range.end + PREFETCH >= count && this.list_error.is_none() {
-                            this.load_more();
-                        }
-                        let shown: Vec<File> = this.shown().into_iter().cloned().collect();
-                        let selected = |ix: Option<usize>| {
-                            ix.and_then(|ix| shown.get(ix))
-                                .is_some_and(|f| this.selected.contains(&f.id))
-                        };
-                        range
-                            .map(|ix| match shown.get(ix) {
-                                Some(f) => {
-                                    let joins =
-                                        (selected(ix.checked_sub(1)), selected(Some(ix + 1)));
-                                    let ring = list_focused
-                                        && this.keyboard_cursor
-                                        && this.cursor.as_deref() == Some(f.id.as_str());
-                                    this.render_row(ix, f, joins, ring, cx)
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(
+                        uniform_list(
+                            "rows",
+                            count + more + SPACER_ROWS,
+                            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                                // Nearing the end fetches the next page, unless it just failed.
+                                if range.end + PREFETCH >= count && this.list_error.is_none() {
+                                    this.load_more();
                                 }
-                                None if ix == count && more == 1 => {
-                                    this.render_more(cx).into_any_element()
-                                }
-                                None => div()
-                                    .id(("spacer", ix))
-                                    .h(rem(ROW_HEIGHT))
-                                    .into_any_element(),
-                            })
-                            .collect::<Vec<_>>()
-                    }),
-                )
-                .track_scroll(&self.rows)
-                .flex_1(),
+                                let shown: Vec<File> =
+                                    this.shown().into_iter().cloned().collect();
+                                let selected = |ix: Option<usize>| {
+                                    ix.and_then(|ix| shown.get(ix))
+                                        .is_some_and(|f| this.selected.contains(&f.id))
+                                };
+                                range
+                                    .map(|ix| match shown.get(ix) {
+                                        Some(f) => {
+                                            let joins = (
+                                                selected(ix.checked_sub(1)),
+                                                selected(Some(ix + 1)),
+                                            );
+                                            let ring = list_focused
+                                                && this.keyboard_cursor
+                                                && this.cursor.as_deref() == Some(f.id.as_str());
+                                            this.render_row(ix, f, joins, ring, cx)
+                                        }
+                                        None if ix == count && more == 1 => {
+                                            this.render_more(cx).into_any_element()
+                                        }
+                                        None => div()
+                                            .id(("spacer", ix))
+                                            .h(rem(ROW_HEIGHT))
+                                            .on_click(cx.listener(
+                                                |this, _: &ClickEvent, window, cx| {
+                                                    if std::mem::take(&mut this.suppress_click) {
+                                                        return;
+                                                    }
+                                                    if !this.selected.is_empty() {
+                                                        this.selected.clear();
+                                                        window.focus(&this.files_focus, cx);
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                            .into_any_element(),
+                                    })
+                                    .collect::<Vec<_>>()
+                            }),
+                        )
+                        .track_scroll(&self.rows)
+                        .size_full(),
+                    )
+                    .child(self.render_marquee_layer(false, cx)),
             )
             .into_any_element()
     }
@@ -3027,7 +3425,9 @@ impl Gdirect {
             })
     }
 
-    /// A right click on a file opens the same menu as its ⋮ button.
+    /// A right click on a file opens the batch menu when multiple items are
+    /// selected and this file is part of the selection; otherwise it selects
+    /// the file and opens the single-item menu (matching Google Drive web).
     fn file_context_menu(
         &self,
         id: impl Into<ElementId>,
@@ -3039,12 +3439,31 @@ impl Gdirect {
         let how = (self.location.trash(), self.settings.office);
         let menu_id = ElementId::from((id.clone(), "menu"));
         let (target, track) = (file.id.clone(), view.clone());
-        ui::ContextMenu::new(id, move |_, _| {
-            file_menu(menu_id.clone(), &file, how, view.clone())
+        ui::ContextMenu::new(id, move |_, cx| {
+            let batch = view
+                .read_with(cx, |this, _| {
+                    if this.selected.len() > 1 && this.selected.contains(&file.id) {
+                        Some(this.picked())
+                    } else {
+                        None
+                    }
+                })
+                .ok()
+                .flatten();
+            if let Some(files) = batch {
+                selection_menu(menu_id.clone(), &files, how.0, view.clone())
+            } else {
+                file_menu(menu_id.clone(), &file, how, view.clone())
+            }
         })
         .on_open_change(move |open, _, cx| {
             let _ = track.update(cx, |this, cx| {
                 if open {
+                    if !this.selected.contains(&target) {
+                        this.selected = vec![target.clone()];
+                        this.anchor = Some(target.clone());
+                        this.cursor = Some(target.clone());
+                    }
                     this.context_row = Some(target.clone());
                 } else if this.context_row.as_deref() == Some(target.as_str()) {
                     this.context_row = None;
@@ -3387,27 +3806,31 @@ impl Gdirect {
         // A divider under the bar above, once tiles scroll beneath it.
         let scrolled = self.grid_scroll.offset().y < px(0.);
         div()
-            .id("grid")
             .flex_1()
             .min_h_0()
-            .track_scroll(&self.grid_scroll)
-            .border_t_1()
-            .border_color(if scrolled {
-                color(ColorRole::OUTLINE_VARIANT)
-            } else {
-                gpui_kit::transparent_black().into()
-            })
-            .overflow_y_scroll()
-            .px(rem(GRID_PAD))
             .relative()
-            .on_mouse_down(MouseButton::Left, self.focus_list(cx))
-            .child(self.folder_context_menu(cx))
             .child(
                 div()
-                    .grid()
-                    .grid_cols(self.grid_columns())
-                    .gap(rem(GRID_GAP))
-                    .children(shown.into_iter().enumerate().map(|(ix, file)| {
+                    .id("grid")
+                    .size_full()
+                    .track_scroll(&self.grid_scroll)
+                    .border_t_1()
+                    .border_color(if scrolled {
+                        color(ColorRole::OUTLINE_VARIANT)
+                    } else {
+                        gpui_kit::transparent_black().into()
+                    })
+                    .overflow_y_scroll()
+                    .px(rem(GRID_PAD))
+                    .relative()
+                    .on_mouse_down(MouseButton::Left, self.focus_list(cx))
+                    .child(self.folder_context_menu(cx))
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(self.grid_columns())
+                            .gap(rem(GRID_GAP))
+                            .children(shown.into_iter().enumerate().map(|(ix, file)| {
                         let selected = self.selected.contains(&file.id);
                         let menu_open = self.menu_open(file);
                         let activate = file.clone();
@@ -3511,11 +3934,27 @@ impl Gdirect {
                             }))
                     })),
             )
-            .when(self.next_page.is_some(), |d| {
-                d.child(self.render_more(cx).pt(rem(8.)))
-            })
-            // The room under the last tiles, a blank block as the list's is.
-            .child(div().h(rem(Self::LISTING_BOTTOM)))
+                    .when(self.next_page.is_some(), |d| {
+                        d.child(self.render_more(cx).pt(rem(8.)))
+                    })
+                    // The room under the last tiles, a blank block as the list's is.
+                    .child(
+                        div()
+                            .id("grid-bottom-spacer")
+                            .h(rem(Self::LISTING_BOTTOM))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                if std::mem::take(&mut this.suppress_click) {
+                                    return;
+                                }
+                                if !this.selected.is_empty() {
+                                    this.selected.clear();
+                                    window.focus(&this.files_focus, cx);
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+            .child(self.render_marquee_layer(true, cx))
     }
 }
 
@@ -3707,6 +4146,99 @@ fn file_menu(
     menu_of(dense_menu(id), groups)
 }
 
+/// Batch right-click menu when multiple items are selected (matching Google Drive web).
+fn selection_menu(
+    id: impl Into<ElementId>,
+    files: &[File],
+    trash: bool,
+    view: WeakEntity<Gdirect>,
+) -> MaterialMenu {
+    let files_owned = files.to_vec();
+    let count_text = item_count(files_owned.len());
+    let item = |label: SharedString,
+                icon: &'static str,
+                act: fn(&mut Gdirect, Vec<File>, &mut Window, &mut Context<Gdirect>)| {
+        let (view, files) = (view.clone(), files_owned.clone());
+        MaterialMenuItem::new(label)
+            .leading(ui::symbol(icon, false))
+            .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                let _ = view.update(cx, |this, cx| {
+                    this.row_menu = None;
+                    this.context_row = None;
+                    act(this, files.clone(), window, cx);
+                });
+            })
+    };
+    let can = Actions::all(files, trash);
+    let mut groups: Vec<Vec<MaterialMenuItem>> = Vec::new();
+    if trash {
+        let mut group = Vec::new();
+        if can.restore {
+            group.push(item(
+                tf!("恢复 ({count_text})", "Restore ({count_text})").into(),
+                "restore_from_trash",
+                |this, fs, _, cx| this.restore(fs, cx),
+            ));
+        }
+        if can.delete {
+            group.push(item(
+                tf!("永久删除 ({count_text})", "Delete forever ({count_text})").into(),
+                "delete_forever",
+                |this, fs, window, cx| this.open_dialog(Dialog::DeleteForever(fs), window, cx),
+            ));
+        }
+        groups.push(group);
+    } else {
+        if can.download {
+            groups.push(vec![item(
+                tf!("下载 ({count_text})", "Download ({count_text})").into(),
+                "download",
+                |this, fs, _, cx| this.download(fs, cx),
+            )]);
+        }
+        let mut edit = Vec::new();
+        if can.copy {
+            edit.push(item(
+                t("复制", "Copy").into(),
+                "content_copy",
+                |this, _, _, cx| this.yank(false, cx),
+            ));
+        }
+        if can.cut {
+            edit.push(item(
+                t("剪切", "Cut").into(),
+                "content_cut",
+                |this, _, _, cx| this.yank(true, cx),
+            ));
+        }
+        groups.push(edit);
+        if can.star {
+            let all_starred = files.iter().all(|f| f.starred);
+            groups.push(vec![if all_starred {
+                item(
+                    t("移除星标", "Remove from starred").into(),
+                    "star_border",
+                    |this, fs, _, cx| this.set_starred(fs, false, cx),
+                )
+            } else {
+                item(
+                    t("添加星标", "Add to starred").into(),
+                    "star",
+                    |this, fs, _, cx| this.set_starred(fs, true, cx),
+                )
+            }]);
+        }
+        if can.trash {
+            groups.push(vec![item(
+                t("移至回收站", "Move to trash").into(),
+                "delete",
+                |this, fs, _, cx| this.trash(fs, cx),
+            )]);
+        }
+    }
+    menu_of(dense_menu(id), groups)
+}
+
 /// A file or folder menu: dense, as desktop menus are, so a file's dozen
 /// actions fit a short window.
 fn dense_menu(id: impl Into<ElementId>) -> MaterialMenu {
@@ -3788,4 +4320,43 @@ fn folder_menu(id: impl Into<ElementId>, here: Here, view: WeakEntity<Gdirect>) 
     }));
     groups.push(rest);
     menu_of(dense_menu(id), groups)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marquee_list_hits_overlapping_rows() {
+        // Dragging downward across rows 2..=6 (row height = 58.0).
+        assert_eq!(marquee_list_indices(10, 58., 120., 350.), vec![2, 3, 4, 5, 6]);
+        // Dragging upward yields the same sorted row indices.
+        assert_eq!(marquee_list_indices(10, 58., 350., 120.), vec![2, 3, 4, 5, 6]);
+        // Clamps to item count and ignores negative out-of-bounds.
+        assert_eq!(marquee_list_indices(3, 58., -20., 500.), vec![0, 1, 2]);
+        assert!(marquee_list_indices(3, 58., -50., -10.).is_empty());
+    }
+
+    #[test]
+    fn marquee_grid_hits_intersecting_tiles() {
+        // 3 columns, 100x100 tiles, gap 10, origin (0, 0).
+        // Row 0: [0..100], [110..210], [220..320]
+        // Row 1: y in [110..210] -> indices 3, 4, 5
+        let hits = marquee_grid_indices(6, 3, 0., 0., 100., 100., 10., 120., 50., 300., 150.);
+        assert_eq!(hits, vec![1, 2, 4, 5]);
+    }
+
+    #[test]
+    fn marquee_additive_preserves_base_selection() {
+        let ids: Vec<String> = (0..5).map(|i| format!("f{i}")).collect();
+        let base = vec!["f0".to_owned(), "f4".to_owned()];
+        assert_eq!(
+            combine_marquee_selection(&ids, &[1, 2], false, &base),
+            vec!["f1", "f2"]
+        );
+        assert_eq!(
+            combine_marquee_selection(&ids, &[1, 2, 4], true, &base),
+            vec!["f0", "f4", "f1", "f2"]
+        );
+    }
 }

@@ -279,6 +279,10 @@ pub struct Gdirect {
     pub filter_hint: &'static str,
     pub sort_menu: bool,
     pub crumb_menu: bool,
+    /// Active mouse drag-to-select (marquee) rectangle on the Files page.
+    pub marquee: Option<crate::files::Marquee>,
+    /// Suppresses the single-row ClickEvent emitted right after a marquee drag ends.
+    pub suppress_click: bool,
 
     // Navigation
     /// The rail is expanded beside the content in a wide window (a setting).
@@ -543,6 +547,8 @@ impl Gdirect {
             filter_hint: "",
             sort_menu: false,
             crumb_menu: false,
+            marquee: None,
+            suppress_click: false,
             rail_expanded: db.setting(crate::nav::RAIL_KEY).ok().flatten().as_deref() != Some("0"),
             rail_modal: false,
             queues: Queues::default(),
@@ -823,6 +829,8 @@ impl Gdirect {
 
     pub fn go(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
+        self.marquee = None;
+        self.suppress_click = false;
         self.focus_page = true;
         if page == Page::Endpoints {
             self.reload_endpoints();
