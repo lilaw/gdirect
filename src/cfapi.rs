@@ -1331,9 +1331,7 @@ mod win {
                 sync,
                 &path,
                 size,
-                LocalUploadMode::Update {
-                    file_id: old_id.clone(),
-                },
+                LocalUploadMode::Update { file_id: old_id },
             )?;
             sync.suppress(&path);
             convert_to_placeholder(&path, &updated.id, false)?;
@@ -1552,6 +1550,7 @@ mod win {
         }
     }
 
+    #[allow(clippy::permissions_set_readonly_false)]
     fn remove_local_entry_quietly(sync: &Arc<SyncEngine>, pool: &Arc<PinPool>, path: &Path, is_dir: bool) {
         pool.cancel(path, is_dir);
         sync.suppress(path);

@@ -67,17 +67,19 @@ jobs:
         run: test -f target/libaria2/lib/libaria2.a || ./scripts/build-libaria2.sh
       - shell: msys2 {0}
         run: set -o pipefail; cargo test 2>&1 | tee cargo-test.log
-      - name: Publish test log on failure
+      - shell: msys2 {0}
+        run: set -o pipefail; cargo clippy --all-targets -- -D warnings 2>&1 | tee cargo-test.log
+      - name: Publish test/clippy log on failure
         if: failure()
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view cfapi-latest 2>$null | Out-Null
-          if ($LASTEXITCODE -ne 0) { gh release create cfapi-latest --title "gdirect Windows CFAPI Latest" --notes "Automated build" --prerelease }
-          gh release upload cfapi-latest cargo-test.log --clobber
-      - shell: msys2 {0}
-        run: set -o pipefail; cargo clippy --all-targets -- -D warnings 2>&1 | tee cargo-test.log
+          if (Test-Path cargo-test.log) {
+            gh release view cfapi-latest 2>$null | Out-Null
+            if ($LASTEXITCODE -ne 0) { gh release create cfapi-latest --title "gdirect Windows CFAPI Latest" --notes "Automated build" --prerelease }
+            gh release upload cfapi-latest cargo-test.log --clobber
+          }
       - shell: msys2 {0}
         run: cargo build --release
       - name: Smoke test standalone binary
