@@ -1466,8 +1466,9 @@ mod tests {
         assert!(items[0].removed && items[0].file.is_none());
         assert_eq!(items[1].file.as_ref().unwrap().name, "doc.txt");
 
-        let ip1: IpAddr = "142.250.27.100".parse().unwrap();
-        let ip2: IpAddr = "172.217.115.100".parse().unwrap();
+        // Loopback addresses keep the client builder independent of the host's adapters.
+        let ip1: IpAddr = "127.0.0.1".parse().unwrap();
+        let ip2: IpAddr = "127.0.0.2".parse().unwrap();
         let api = Api::new(PathBuf::from("test.sqlite3"), None, Some(ip1), None, true).unwrap();
         api.set_backups(vec![(ip1, None), (ip2, Some("g.cn".into()))]);
         assert_eq!(api.route().2.len(), 1);
