@@ -87,6 +87,8 @@ pub struct Upload {
     /// The Drive id of the finished upload.
     pub result: Option<String>,
     pub cancel: Option<Arc<AtomicBool>>,
+    /// True when driven automatically by a Windows Cloud Files (`cfapi`) sync upload.
+    pub cfapi: bool,
 }
 
 impl Upload {
@@ -242,6 +244,7 @@ impl Queues {
             sampled: None,
             result: None,
             cancel: None,
+            cfapi: false,
         });
     }
 
@@ -285,14 +288,45 @@ impl Queues {
 
     pub fn retry_failed(&mut self) -> usize {
         let mut n = 0;
+        #[cfg(windows)]
+        {
+            let mut cf_dl = Vec::new();
+            self.downloads.retain(|d| {
+                if d.cfapi && matches!(d.state, State::Failed(_)) {
+                    cf_dl.push(d.output.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for p in cf_dl {
+                if gdirect::cfapi::retry_file(&p) {
+                    n += 1;
+                }
+            }
+            let mut cf_up = Vec::new();
+            self.uploads.retain(|u| {
+                if u.cfapi && matches!(u.state, State::Failed(_)) {
+                    cf_up.push(u.path.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for p in cf_up {
+                if gdirect::cfapi::retry_upload(&p) {
+                    n += 1;
+                }
+            }
+        }
         for d in &mut self.downloads {
-            if matches!(d.state, State::Failed(_)) {
+            if !d.cfapi && matches!(d.state, State::Failed(_)) {
                 d.state = State::Queued;
                 n += 1;
             }
         }
         for u in &mut self.uploads {
-            if matches!(u.state, State::Failed(_)) {
+            if !u.cfapi && matches!(u.state, State::Failed(_)) {
                 u.state = State::Queued;
                 n += 1;
             }
@@ -336,9 +370,91 @@ impl Queues {
     }
 
     /// Updates or inserts a live Windows Cloud Files (`cfapi`) mount transfer
-    /// so it renders natively in the Transfers page and navigation badge.
+    /// so downloads and sync uploads render natively in the Transfers page.
     pub fn apply_cfapi(&mut self, ev: gdirect::cfapi::TransferEvent, account: &str) {
-        use gdirect::cfapi::TransferState;
+        use gdirect::cfapi::{TransferDirection, TransferState};
+        if ev.direction == TransferDirection::Upload {
+            let job_id = (2u64 << 40) + ev.id;
+            let parent_name = ev
+                .path
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Google Drive".into());
+            let progress = TreeProgress {
+                path: ev.name.clone(),
+                files_done: usize::from(ev.done >= ev.total && ev.total > 0),
+                files_total: 1,
+                bytes_done: ev.done,
+                bytes_total: ev.total,
+                file_done: ev.done,
+                file_total: ev.total,
+            };
+            match ev.state {
+                TransferState::Queued | TransferState::Running => {
+                    let next_state = if ev.state == TransferState::Queued {
+                        State::Queued
+                    } else {
+                        State::Running
+                    };
+                    if let Some(job) = self.uploads.iter_mut().find(|u| u.id == job_id) {
+                        job.progress = progress;
+                        job.speed = ev.speed;
+                        job.state = next_state;
+                    } else {
+                        self.uploads.push(Upload {
+                            id: job_id,
+                            account: account.to_owned(),
+                            path: ev.path,
+                            folder: false,
+                            parent: (String::new(), parent_name),
+                            state: next_state,
+                            progress,
+                            speed: ev.speed,
+                            sampled: None,
+                            result: (!ev.file_id.is_empty()).then_some(ev.file_id),
+                            cancel: Some(ev.cancel),
+                            cfapi: true,
+                        });
+                    }
+                }
+                TransferState::Done { .. } => {
+                    let note = tf!(
+                        "{} · 云盘已同步",
+                        "{} · synced to Drive",
+                        format::bytes(ev.total)
+                    );
+                    if let Some(job) = self.uploads.iter_mut().find(|u| u.id == job_id) {
+                        job.progress = TreeProgress {
+                            path: ev.name,
+                            files_done: 1,
+                            files_total: 1,
+                            bytes_done: ev.total,
+                            bytes_total: ev.total,
+                            file_done: ev.total,
+                            file_total: ev.total,
+                        };
+                        job.speed = 0;
+                        if !ev.file_id.is_empty() {
+                            job.result = Some(ev.file_id);
+                        }
+                        job.state = State::Done {
+                            at: Local::now(),
+                            note,
+                        };
+                    }
+                }
+                TransferState::Failed(err) => {
+                    if err == "Cancelled" {
+                        self.uploads.retain(|u| u.id != job_id);
+                    } else if let Some(job) = self.uploads.iter_mut().find(|u| u.id == job_id) {
+                        job.speed = 0;
+                        job.state = State::Failed(err);
+                    }
+                }
+            }
+            return;
+        }
         let job_id = (1u64 << 40) + ev.id;
         match ev.state {
             TransferState::Queued => {
@@ -427,13 +543,17 @@ impl Queues {
     }
 
     pub fn next_upload(&mut self, account: &str) -> Option<&mut Upload> {
-        if self.active_upload().is_some() {
+        if self
+            .uploads
+            .iter()
+            .any(|u| !u.cfapi && u.state == State::Running)
+        {
             return None;
         }
         let job = self
             .uploads
             .iter_mut()
-            .find(|u| u.state == State::Queued && u.account == account)?;
+            .find(|u| !u.cfapi && u.state == State::Queued && u.account == account)?;
         job.state = State::Running;
         job.speed = 0;
         job.sampled = None;

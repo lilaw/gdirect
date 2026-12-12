@@ -219,6 +219,35 @@ enum Commands {
         #[command(flatten)]
         transfer: Transfer,
     },
+    /// Create a folder in Google Drive
+    Mkdir {
+        /// Folder name to create
+        name: String,
+        /// Parent folder ID (default: root)
+        #[arg(long, default_value = "root")]
+        parent: String,
+        #[command(flatten)]
+        route: Route,
+    },
+    /// Rename a file or folder in Google Drive
+    Rename {
+        /// File or folder ID
+        id: String,
+        /// New name
+        name: String,
+        #[command(flatten)]
+        route: Route,
+    },
+    /// Move a file or folder to the Drive trash (or delete permanently with --permanent)
+    Trash {
+        /// File or folder ID
+        id: String,
+        /// Delete permanently, skipping the trash
+        #[arg(long)]
+        permanent: bool,
+        #[command(flatten)]
+        route: Route,
+    },
 }
 /// One line on how connections leave this machine, for `scan --list`.
 fn network_summary(status: &netif::Status) -> String {
@@ -522,6 +551,37 @@ fn run(cli: Cli) -> Result<()> {
                 ca_cert: transfer.ca_cert,
             };
             tui::run(api, options)?;
+        }
+        Commands::Mkdir {
+            name,
+            parent,
+            route,
+        } => {
+            let account = account()?;
+            let api = direct_route(&db, &route)?.api(db_path, account)?;
+            let created = api.create(&parent, &name, true)?;
+            println!("{}\t{}", created.id, created.name);
+        }
+        Commands::Rename { id, name, route } => {
+            let account = account()?;
+            let api = direct_route(&db, &route)?.api(db_path, account)?;
+            let updated = api.rename(&id, &name)?;
+            println!("{}\t{}", updated.id, updated.name);
+        }
+        Commands::Trash {
+            id,
+            permanent,
+            route,
+        } => {
+            let account = account()?;
+            let api = direct_route(&db, &route)?.api(db_path, account)?;
+            if permanent {
+                api.delete(&id)?;
+                println!("{id}\tdeleted");
+            } else {
+                let trashed = api.trash(&id)?;
+                println!("{}\ttrashed", trashed.id);
+            }
         }
     }
     Ok(())

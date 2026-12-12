@@ -77,8 +77,8 @@ impl Gdirect {
             move || -> anyhow::Result<()> {
                 let db = Store::open(&db_path)?;
                 gdirect::scan::run_with(&db, file.as_deref(), &cancel, &mut |event| {
-                    let _ = tx.send(Box::new(move |this: &mut Gdirect, _| {
-                        this.scan_event(event)
+                    let _ = tx.send(Box::new(move |this: &mut Gdirect, cx| {
+                        this.scan_event(event, cx)
                     }));
                 })
             },
@@ -101,13 +101,19 @@ impl Gdirect {
                     Err(e) if !cancelled => this.scan_error = Some(format!("{e:#}")),
                     Err(_) => {}
                 }
-                // A first scan unblocks the connection that was waiting for one;
-                // a later one moves an unpinned connection to the fastest front end.
-                let reroute = finished && this.settings.pinned.is_none();
-                if (this.api.is_none() || reroute) && this.account.is_some() && !this.connecting {
+                // When already connected (via the 1st verified IP), smoothly
+                // switch the shared live client & mount to the fastest verified
+                // endpoint in-place; otherwise connect now.
+                if finished
+                    && this.settings.pinned.is_none()
+                    && let Some(api) = this.api.clone()
+                {
+                    this.upgrade_live_route(&api, true);
+                }
+                if this.api.is_none() && this.account.is_some() && !this.connecting {
                     if this.settings.pinned.is_some() || this.has_route() {
                         this.connect(cx);
-                    } else if this.api.is_none() && this.scan_error.is_none() {
+                    } else if this.scan_error.is_none() {
                         this.connect_error = Some(
                             t(
                                 "没有找到可直达的 Google 前端，请在“线路”页重新扫描或导入候选 IP。",
@@ -123,7 +129,25 @@ impl Gdirect {
         cx.notify();
     }
 
-    fn scan_event(&mut self, event: Event) {
+    fn upgrade_live_route(&self, api: &gdirect::api::Api, switch_primary: bool) {
+        if self.settings.pinned.is_some() {
+            return;
+        }
+        let Ok(direct) = gdirect::route::resolve(&self.db, None, self.settings.identity.sni())
+        else {
+            return;
+        };
+        if switch_primary {
+            let _ = api.update_route(direct.ip, direct.sni, direct.backups);
+        } else {
+            let mut all = Vec::with_capacity(1 + direct.backups.len());
+            all.push((direct.ip, direct.sni));
+            all.extend(direct.backups);
+            api.set_backups(all);
+        }
+    }
+
+    fn scan_event(&mut self, event: Event, cx: &mut Context<Self>) {
         let Some((_, state)) = self.scan.as_mut() else {
             return;
         };
@@ -146,6 +170,17 @@ impl Gdirect {
             Event::Verified { .. } => {
                 state.good += 1;
                 self.reload_endpoints();
+                // Connect immediately as soon as the 1st working endpoint verifies;
+                // remaining endpoints continue scanning in the background as backups.
+                if self.api.is_none()
+                    && self.account.is_some()
+                    && !self.connecting
+                    && (self.settings.pinned.is_some() || self.has_route())
+                {
+                    self.connect(cx);
+                } else if let Some(api) = self.api.clone() {
+                    self.upgrade_live_route(&api, false);
+                }
             }
             Event::Unavailable(_) => self.reload_endpoints(),
             // The Settings page shows how connections leave this machine.

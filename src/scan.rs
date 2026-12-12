@@ -22,6 +22,8 @@ const MAX_PROBES: usize = 60_000;
 const BATCH: usize = 2048;
 const TCP_WORKERS: usize = 256;
 const TCP_TIMEOUT: Duration = Duration::from_secs(2);
+/// Tighter TCP timeout used for the dedicated fast-pass over historical cached IPs.
+const FAST_TCP_TIMEOUT: Duration = Duration::from_millis(800);
 /// Host numbers inside a /24 where Google's general front ends answer. .187,
 /// .207 and .219 are Cloud Storage-only front ends and never serve Drive.
 const OFFSETS: [u8; 7] = [100, 113, 155, 132, 138, 91, 123];
@@ -312,7 +314,7 @@ fn plan(
 }
 /// TCP connect to port 443 on every address; returns the ones that answered
 /// with their connect time, fastest first.
-fn tcp_sweep(ips: &[IpAddr]) -> Vec<(IpAddr, Duration)> {
+fn tcp_sweep(ips: &[IpAddr], timeout: Duration) -> Vec<(IpAddr, Duration)> {
     let interface = crate::netif::bound();
     let next = AtomicUsize::new(0);
     let open = Mutex::new(Vec::new());
@@ -322,8 +324,7 @@ fn tcp_sweep(ips: &[IpAddr]) -> Vec<(IpAddr, Duration)> {
                 while let Some(&ip) = ips.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let start = Instant::now();
                     let address = SocketAddr::new(ip, 443);
-                    if crate::netif::connect_via(&address, TCP_TIMEOUT, interface.as_ref()).is_ok()
-                    {
+                    if crate::netif::connect_via(&address, timeout, interface.as_ref()).is_ok() {
                         open.lock().unwrap().push((ip, start.elapsed()));
                     }
                 }
@@ -339,36 +340,103 @@ type Verdict = (
     std::result::Result<(i64, Option<String>), String>,
     &'static str,
 );
-/// Full probe of each address with 8 workers: the real SNI first, the forged
-/// identity only when the real one cannot complete. Stops handing out work
-/// once `enough` endpoints have verified.
-fn verify(ips: &[IpAddr], enough: usize, cancel: &AtomicBool) -> Vec<Verdict> {
-    let next = AtomicUsize::new(0);
-    let good = AtomicUsize::new(0);
-    let results = Mutex::new(Vec::new());
-    thread::scope(|scope| {
-        for _ in 0..8.min(ips.len()) {
-            scope.spawn(|| {
-                while good.load(Ordering::Relaxed) < enough && !cancel.load(Ordering::Relaxed) {
-                    let Some(&ip) = ips.get(next.fetch_add(1, Ordering::Relaxed)) else {
-                        break;
-                    };
-                    let (result, sni) = match probe(ip, false) {
-                        Ok(ok) => (Ok(ok), ""),
-                        Err(real) => match probe(ip, true) {
-                            Ok(ok) => (Ok(ok), crate::api::FORGED_HOST),
-                            Err(forged) => (Err(format!("{real:#} | forged: {forged:#}")), ""),
-                        },
-                    };
-                    if result.is_ok() {
-                        good.fetch_add(1, Ordering::Relaxed);
-                    }
-                    results.lock().unwrap().push((ip, result, sni));
+/// Full probe of each address with up to 8 detached workers: the real SNI
+/// first, the forged identity only when the real one cannot complete. Streams
+/// each verdict into SQLite and `report` the instant a worker finishes so the
+/// first verified endpoint connects immediately without waiting on slow or dead
+/// peers, and returns as soon as `enough` endpoints verify.
+fn verify_and_record(
+    db: &Store,
+    ips: &[IpAddr],
+    enough: usize,
+    cancel: &AtomicBool,
+    store_failures: impl Fn(IpAddr) -> bool,
+    warned: &mut bool,
+    report: &mut dyn FnMut(Event),
+) -> Result<Vec<IpAddr>> {
+    if ips.is_empty() || enough == 0 {
+        return Ok(Vec::new());
+    }
+    let workers = 8.min(ips.len());
+    let shared_ips: std::sync::Arc<[IpAddr]> = ips.into();
+    let next = std::sync::Arc::new(AtomicUsize::new(0));
+    let found = std::sync::Arc::new(AtomicUsize::new(0));
+    let batch_stop = std::sync::Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel::<Verdict>();
+
+    for _ in 0..workers {
+        let ips_w = shared_ips.clone();
+        let next_w = next.clone();
+        let found_w = found.clone();
+        let stop_w = batch_stop.clone();
+        let tx_w = tx.clone();
+        thread::spawn(move || {
+            while !stop_w.load(Ordering::Relaxed) && found_w.load(Ordering::Relaxed) < enough {
+                let Some(&ip) = ips_w.get(next_w.fetch_add(1, Ordering::Relaxed)) else {
+                    break;
+                };
+                let (result, sni) = match probe(ip, false) {
+                    Ok(ok) => (Ok(ok), ""),
+                    Err(_) if stop_w.load(Ordering::Relaxed) => break,
+                    Err(real) => match probe(ip, true) {
+                        Ok(ok) => (Ok(ok), crate::api::FORGED_HOST),
+                        Err(forged) => (Err(format!("{real:#} | forged: {forged:#}")), ""),
+                    },
+                };
+                if stop_w.load(Ordering::Relaxed) {
+                    break;
                 }
-            });
+                if result.is_ok() {
+                    found_w.fetch_add(1, Ordering::Relaxed);
+                }
+                if tx_w.send((ip, result, sni)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    drop(tx);
+
+    let mut good = Vec::new();
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            batch_stop.store(true, Ordering::Relaxed);
+            break;
         }
-    });
-    results.into_inner().unwrap()
+        let (ip, result, sni) = match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(verdict) => verdict,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        match result {
+            Ok((ms, problem)) => {
+                if let Some(problem) = problem
+                    && !*warned
+                {
+                    report(Event::ProbeWarning(problem));
+                    *warned = true;
+                }
+                db.endpoint(&ip.to_string(), Some(ms), None, sni)?;
+                report(Event::Verified {
+                    ip,
+                    ms,
+                    sni: sni.to_owned(),
+                });
+                good.push(ip);
+                if good.len() >= enough {
+                    batch_stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+            Err(error) if store_failures(ip) => {
+                db.endpoint(&ip.to_string(), None, Some(&error), "")?;
+                report(Event::Unavailable(ip));
+            }
+            Err(_) => {}
+        }
+    }
+    batch_stop.store(true, Ordering::Relaxed);
+    Ok(good)
 }
 // A missing or changed public test file is reported as a warning, not as a dead IP.
 //
@@ -427,41 +495,6 @@ fn probe(ip: IpAddr, forged: bool) -> Result<(i64, Option<String>)> {
     };
     Ok((start.elapsed().as_millis() as i64, warning))
 }
-/// Records verdicts and prints the working endpoints; returns how many verified.
-fn record(
-    db: &Store,
-    verdicts: Vec<Verdict>,
-    store_failures: impl Fn(IpAddr) -> bool,
-    warned: &mut bool,
-    report: &mut dyn FnMut(Event),
-) -> Result<Vec<IpAddr>> {
-    let mut good = Vec::new();
-    for (ip, result, sni) in verdicts {
-        match result {
-            Ok((ms, problem)) => {
-                if let Some(problem) = problem
-                    && !*warned
-                {
-                    report(Event::ProbeWarning(problem));
-                    *warned = true;
-                }
-                db.endpoint(&ip.to_string(), Some(ms), None, sni)?;
-                report(Event::Verified {
-                    ip,
-                    ms,
-                    sni: sni.to_owned(),
-                });
-                good.push(ip);
-            }
-            Err(error) if store_failures(ip) => {
-                db.endpoint(&ip.to_string(), None, Some(&error), "")?;
-                report(Event::Unavailable(ip));
-            }
-            Err(_) => {}
-        }
-    }
-    Ok(good)
-}
 pub fn run(db: &Store, path: Option<&Path>) -> Result<()> {
     run_with(db, path, &AtomicBool::new(false), &mut |event| {
         if !matches!(event, Event::Swept { .. }) {
@@ -471,6 +504,15 @@ pub fn run(db: &Store, path: Option<&Path>) -> Result<()> {
     eprintln!("Verified endpoints saved in SQLite.");
     Ok(())
 }
+/// Fast route acquisition: probes historical cached endpoints first and returns
+/// immediately as soon as the 1st working Google front end verifies.
+pub fn run_first(db: &Store) -> Result<()> {
+    run_with_target(db, None, 1, &AtomicBool::new(false), &mut |event| {
+        if !matches!(event, Event::Swept { .. }) {
+            eprintln!("{event}")
+        }
+    })
+}
 /// [`run`], reporting progress to `report` instead of printing it. Setting
 /// `cancel` stops verifying and sweeping; addresses already verified are kept.
 pub fn run_with(
@@ -479,7 +521,18 @@ pub fn run_with(
     cancel: &AtomicBool,
     report: &mut dyn FnMut(Event),
 ) -> Result<()> {
-    let google = crate::ranges::current(db);
+    run_with_target(db, path, TARGET, cancel, report)
+}
+/// [`run_with`] stopping after `target` verified endpoints (used with `1` for
+/// instant first-IP connection and `TARGET` for full background sweeps).
+pub fn run_with_target(
+    db: &Store,
+    path: Option<&Path>,
+    target: usize,
+    cancel: &AtomicBool,
+    report: &mut dyn FnMut(Event),
+) -> Result<()> {
+    let mut google = crate::ranges::current(db);
     let mut warned = false;
     // Endpoints from another network path are re-verified, not trusted.
     crate::netif::sync(db)?;
@@ -492,72 +545,123 @@ pub fn run_with(
     if let Some(path) = path {
         let ips = file_candidates(path, &google, report)?;
         report(Event::Candidates(ips.len()));
-        let verdicts = verify(&ips, usize::MAX, cancel);
-        record(db, verdicts, |_| true, &mut warned, report)?;
+        verify_and_record(db, &ips, usize::MAX, cancel, |_| true, &mut warned, report)?;
     } else {
-        crate::ranges::refresh(db, db.best_route()?.map(|r| r.ip));
-        let google = crate::ranges::current(db);
+        let target = target.max(1);
         let known: Vec<IpAddr> = db
             .rescan_candidates(LIMIT)?
             .iter()
             .filter_map(|ip| ip.parse().ok())
             .collect();
-        // DNS supplies candidates only; poisoned answers fall outside Google's space.
-        let dns: Vec<IpAddr> = ["www.googleapis.com", "drive.usercontent.google.com"]
-            .iter()
-            .filter_map(|host| (*host, 443).to_socket_addrs().ok())
-            .flatten()
-            .map(|a| a.ip())
-            .collect();
         let ipv6 = ipv6_route(network.bound());
-        let mut queue = plan(&google, &known, &dns, ipv6, &mut Shuffle::new());
         let mut tried: HashSet<IpAddr> = HashSet::new();
         let mut reached: HashSet<IpAddr> = HashSet::new();
-        report(Event::Sweeping {
-            ipv6,
-            target: TARGET,
-        });
+        report(Event::Sweeping { ipv6, target });
         let (mut probed, mut open, mut good) = (0, 0, 0);
-        let mut intercepted = false;
-        while good < TARGET
-            && probed < MAX_PROBES
-            && !queue.is_empty()
-            && !cancel.load(Ordering::Relaxed)
-        {
-            let batch: Vec<IpAddr> = std::iter::from_fn(|| queue.pop_front())
-                .filter(|ip| tried.insert(*ip))
-                .take(BATCH)
-                .collect();
-            probed += batch.len();
-            let answered = tcp_sweep(&batch);
+        let mut priority_working = Vec::new();
+
+        // Phase 1: Fast dedicated pass over historical cached endpoints in SQLite
+        // before touching DNS, weekly range feeds, or 2048-address random batches.
+        let priority: Vec<IpAddr> = known
+            .iter()
+            .copied()
+            .filter(|&ip| public(ip) && google.contains(ip) && tried.insert(ip))
+            .collect();
+        if !priority.is_empty() && !cancel.load(Ordering::Relaxed) {
+            probed += priority.len();
+            let answered = tcp_sweep(&priority, FAST_TCP_TIMEOUT);
             open += answered.len();
-            // Real networks block most of Google; a TUN proxy accepts every connect.
-            if batch.len() >= 256 && answered.len() * 10 >= batch.len() * 9 && !intercepted {
-                intercepted = true;
-                report(Event::Intercepted { bypassing });
-            }
             let candidates: Vec<IpAddr> = answered.into_iter().map(|(ip, _)| ip).collect();
             reached.extend(&candidates);
-            report(Event::Swept { probed, open });
-            let verdicts = verify(&candidates, TARGET - good, cancel);
-            let working = record(db, verdicts, |ip| known.contains(&ip), &mut warned, report)?;
-            good += working.len();
-            // Front ends come in groups: the rest of a working /24 or /64 goes next.
-            for &ip in working.iter().rev() {
+            if !candidates.is_empty() {
+                report(Event::Swept { probed, open });
+                let working = verify_and_record(
+                    db,
+                    &candidates,
+                    target - good,
+                    cancel,
+                    |ip| known.contains(&ip),
+                    &mut warned,
+                    report,
+                )?;
+                good += working.len();
+                priority_working = working;
+            }
+            report(Event::Progress { probed, open, good });
+        }
+
+        // Phase 2: Full sweep only if historical cached IPs did not satisfy `target`.
+        if good < target && !cancel.load(Ordering::Relaxed) {
+            crate::ranges::refresh(db, db.best_route()?.map(|r| r.ip));
+            google = crate::ranges::current(db);
+            // DNS supplies candidates only; poisoned answers fall outside Google's space.
+            let dns: Vec<IpAddr> = ["www.googleapis.com", "drive.usercontent.google.com"]
+                .iter()
+                .filter_map(|host| (*host, 443).to_socket_addrs().ok())
+                .flatten()
+                .map(|a| a.ip())
+                .collect();
+            let mut queue = plan(&google, &known, &dns, ipv6, &mut Shuffle::new());
+            for &ip in priority_working.iter().rev() {
                 for neighbour in neighbours(ip) {
                     if !tried.contains(&neighbour) {
                         queue.push_front(neighbour);
                     }
                 }
             }
-            report(Event::Progress { probed, open, good });
+            let mut intercepted = false;
+            while good < target
+                && probed < MAX_PROBES
+                && !queue.is_empty()
+                && !cancel.load(Ordering::Relaxed)
+            {
+                let batch: Vec<IpAddr> = std::iter::from_fn(|| queue.pop_front())
+                    .filter(|ip| tried.insert(*ip))
+                    .take(BATCH)
+                    .collect();
+                if batch.is_empty() {
+                    break;
+                }
+                probed += batch.len();
+                let answered = tcp_sweep(&batch, TCP_TIMEOUT);
+                open += answered.len();
+                // Real networks block most of Google; a TUN proxy accepts every connect.
+                if batch.len() >= 256 && answered.len() * 10 >= batch.len() * 9 && !intercepted {
+                    intercepted = true;
+                    report(Event::Intercepted { bypassing });
+                }
+                let candidates: Vec<IpAddr> = answered.into_iter().map(|(ip, _)| ip).collect();
+                reached.extend(&candidates);
+                report(Event::Swept { probed, open });
+                let working = verify_and_record(
+                    db,
+                    &candidates,
+                    target - good,
+                    cancel,
+                    |ip| known.contains(&ip),
+                    &mut warned,
+                    report,
+                )?;
+                good += working.len();
+                // Front ends come in groups: the rest of a working /24 or /64 goes next.
+                for &ip in working.iter().rev() {
+                    for neighbour in neighbours(ip) {
+                        if !tried.contains(&neighbour) {
+                            queue.push_front(neighbour);
+                        }
+                    }
+                }
+                report(Event::Progress { probed, open, good });
+            }
         }
-        // Earlier endpoints that no longer even answer TCP are marked dead.
-        for ip in known
-            .iter()
-            .filter(|ip| tried.contains(ip) && !reached.contains(ip))
-        {
-            db.endpoint(&ip.to_string(), None, Some("no TCP answer"), "")?;
+        // Earlier endpoints that no longer even answer TCP during a full scan are marked dead.
+        if target >= TARGET {
+            for ip in known
+                .iter()
+                .filter(|ip| tried.contains(ip) && !reached.contains(ip))
+            {
+                db.endpoint(&ip.to_string(), None, Some("no TCP answer"), "")?;
+            }
         }
     }
     crate::netif::record(db, via.as_deref())?;

@@ -4,6 +4,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-windows:
     name: Build gdirect.exe (x86_64-pc-windows-gnu)
@@ -79,6 +82,21 @@ jobs:
           name: gdirect-windows-cfapi
           path: target/x86_64-pc-windows-gnu/release/gdirect.exe
           if-no-files-found: error
+      - name: Publish gdirect.exe to cfapi-latest release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for ($i = 0; $i -lt 3; $i++) {
+            gh release view cfapi-latest 2>$null | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+              gh release create cfapi-latest --title "gdirect Windows CFAPI Latest" --notes "Automated Windows CFAPI build (${{ github.sha }})" --prerelease 2>$null
+            }
+            gh release upload cfapi-latest target/x86_64-pc-windows-gnu/release/gdirect.exe --clobber
+            if ($LASTEXITCODE -eq 0) { break }
+            Start-Sleep -Seconds 3
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to upload gdirect.exe to release' }
 
   build-desktop-windows:
     name: Build gdirect-desktop GUI (x86_64-pc-windows-gnu)
@@ -159,3 +177,19 @@ jobs:
             gdirect/dist/gdirect-desktop-windows-x64.msi
             gdirect/desktop/target/x86_64-pc-windows-gnu/release/gdirect-desktop.exe
           if-no-files-found: error
+      - name: Publish desktop binaries to cfapi-latest release
+        shell: pwsh
+        working-directory: gdirect
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for ($i = 0; $i -lt 3; $i++) {
+            gh release view cfapi-latest 2>$null | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+              gh release create cfapi-latest --title "gdirect Windows CFAPI Latest" --notes "Automated Windows CFAPI build (${{ github.sha }})" --prerelease 2>$null
+            }
+            gh release upload cfapi-latest dist/gdirect-desktop-windows-x64.msi desktop/target/x86_64-pc-windows-gnu/release/gdirect-desktop.exe --clobber
+            if ($LASTEXITCODE -eq 0) { break }
+            Start-Sleep -Seconds 3
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to upload desktop binaries to release' }

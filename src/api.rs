@@ -190,6 +190,15 @@ pub struct About {
     pub email: String,
     pub storage: Quota,
 }
+/// One delta entry from Google Drive's `changes.list` feed.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Change {
+    pub file_id: String,
+    #[serde(default)]
+    pub removed: bool,
+    pub file: Option<File>,
+}
 /// Escapes `s` for use inside a single-quoted Drive query literal.
 pub fn quote(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\'', "\\'")
@@ -461,6 +470,33 @@ impl Api {
     pub fn with_backups(self, backups: Vec<Endpoint>) -> Self {
         self.live.lock().unwrap().backups = backups.into();
         self
+    }
+    /// Replaces the backup endpoint list on a live client without interrupting
+    /// in-flight requests.
+    pub fn set_backups(&self, backups: Vec<Endpoint>) {
+        let mut live = self.live.lock().unwrap();
+        let current = live.ip;
+        live.backups = backups
+            .into_iter()
+            .filter(|(ip, _)| Some(*ip) != current)
+            .collect();
+    }
+    /// Switches a live client (and every clone sharing it, including an active
+    /// Cloud Files mount) to a newly verified primary endpoint and backup list.
+    pub fn update_route(
+        &self,
+        ip: IpAddr,
+        forged: Option<String>,
+        backups: Vec<Endpoint>,
+    ) -> Result<()> {
+        let forged = forged.filter(|s| !s.is_empty());
+        let client = client_for(Some(ip), forged.as_deref(), API_HOST)?;
+        let mut live = self.live.lock().unwrap();
+        live.client = client;
+        live.ip = Some(ip);
+        live.forged = forged;
+        live.backups = backups.into_iter().filter(|(b, _)| *b != ip).collect();
+        Ok(())
     }
     /// Current endpoint, its identity and the remaining backups, for downloads.
     pub fn route(&self) -> (Option<IpAddr>, Option<String>, Vec<Endpoint>) {
@@ -1035,6 +1071,53 @@ impl Api {
             .map(|json| serde_json::from_str(&json).map_err(Into::into))
             .unwrap_or_else(|| Ok(Vec::new()))
     }
+    /// Fetches the current Drive Changes cursor (`changes.getStartPageToken`)
+    /// so subsequent [`Api::changes_since`] polls report remote deltas.
+    pub fn changes_start_token(&self) -> Result<String> {
+        let data = self.get(
+            "changes/startPageToken",
+            &[("supportsAllDrives".into(), "true".into())],
+        )?;
+        Ok(data["startPageToken"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context("Drive API did not return a startPageToken")?
+            .to_owned())
+    }
+    /// Fetches all remote changes since `page_token`, returning
+    /// `(changes, new_start_page_token)`.
+    pub fn changes_since(&self, page_token: &str) -> Result<(Vec<Change>, String)> {
+        ensure!(!page_token.trim().is_empty(), "empty changes page token");
+        let mut changes = Vec::new();
+        let mut token = page_token.to_owned();
+        let fields = format!("nextPageToken,newStartPageToken,changes(fileId,removed,file({FIELDS}))");
+        loop {
+            let data = self.get(
+                "changes",
+                &[
+                    ("pageToken".into(), token),
+                    ("pageSize".into(), "1000".into()),
+                    ("includeRemoved".into(), "true".into()),
+                    ("includeItemsFromAllDrives".into(), "true".into()),
+                    ("supportsAllDrives".into(), "true".into()),
+                    ("fields".into(), fields.clone()),
+                ],
+            )?;
+            let batch: Vec<Change> =
+                serde_json::from_value(data["changes"].clone()).unwrap_or_default();
+            changes.extend(batch);
+            if let Some(next) = data["nextPageToken"].as_str().filter(|s| !s.is_empty()) {
+                token = next.to_owned();
+                continue;
+            }
+            let new_start = data["newStartPageToken"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .context("Drive changes feed missing newStartPageToken")?
+                .to_owned();
+            return Ok((changes, new_start));
+        }
+    }
 }
 pub fn validate_token(token: String) -> Result<String> {
     ensure!(
@@ -1369,5 +1452,30 @@ mod tests {
     fn names_cannot_escape() {
         assert_eq!(safe_name("../a\n"), ".._a_");
         assert_eq!(safe_name(".."), "download");
+    }
+    #[test]
+    fn parses_drive_changes_and_updates_live_routes() {
+        let items: Vec<Change> = serde_json::from_str(
+            r#"[
+                {"fileId":"f1","removed":true},
+                {"fileId":"f2","removed":false,"file":{"id":"f2","name":"doc.txt","mimeType":"text/plain","size":"12","parents":["root"]}}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items[0].removed && items[0].file.is_none());
+        assert_eq!(items[1].file.as_ref().unwrap().name, "doc.txt");
+
+        let ip1: IpAddr = "142.250.27.100".parse().unwrap();
+        let ip2: IpAddr = "172.217.115.100".parse().unwrap();
+        let api = Api::new(PathBuf::from("test.sqlite3"), None, Some(ip1), None, true).unwrap();
+        api.set_backups(vec![(ip1, None), (ip2, Some("g.cn".into()))]);
+        assert_eq!(api.route().2.len(), 1);
+        assert_eq!(api.route().2[0].0, ip2);
+        api.update_route(ip2, Some("g.cn".into()), vec![(ip1, None)])
+            .unwrap();
+        assert_eq!(api.route().0, Some(ip2));
+        assert_eq!(api.route().1.as_deref(), Some("g.cn"));
+        assert_eq!(api.route().2.len(), 1);
     }
 }

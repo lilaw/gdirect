@@ -83,15 +83,34 @@ impl Gdirect {
                 }
             }
             Action::ResumeUpload(id) => {
+                #[cfg(windows)]
+                if let Some(pos) = self
+                    .queues
+                    .uploads
+                    .iter()
+                    .position(|u| u.id == id && u.cfapi)
+                {
+                    let path = self.queues.uploads.remove(pos).path;
+                    gdirect::cfapi::retry_upload(&path);
+                    cx.notify();
+                    return;
+                }
                 if let Some(job) = self.queues.upload(id) {
                     job.state = State::Queued;
                 }
                 self.pump(cx);
             }
-            Action::RemoveUpload(id) => self
-                .queues
-                .uploads
-                .retain(|u| u.id != id || u.state == State::Running),
+            Action::RemoveUpload(id) => {
+                if let Some(job) = self.queues.upload(id)
+                    && job.cfapi
+                    && let Some(cancel) = &job.cancel
+                {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                self.queues
+                    .uploads
+                    .retain(|u| u.id != id || u.state == State::Running);
+            }
         }
         cx.notify();
     }

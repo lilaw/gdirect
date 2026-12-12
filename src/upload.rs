@@ -15,7 +15,12 @@ use std::{
 };
 
 const CHUNK: u64 = 32 * 1024 * 1024;
-const FIELDS: &str = "id,name,mimeType,size,md5Checksum";
+const FIELDS: &str = "id,name,mimeType,size,modifiedTime,createdTime,md5Checksum,parents";
+#[derive(Clone, Copy)]
+enum UploadTarget<'a> {
+    Create { parent: &'a str, name: &'a str },
+    Update { file_id: &'a str },
+}
 #[derive(Serialize, Deserialize)]
 struct Session {
     size: u64,
@@ -81,11 +86,28 @@ impl Api {
                 .header("Content-Length", 0)
         })
     }
-    /// Starts a new resumable upload session.
-    fn upload_session(&self, token: &str, size: u64, name: &str, parent: &str) -> Result<Response> {
+    /// Starts a new resumable upload session (creating a file or updating an existing one).
+    fn upload_session(
+        &self,
+        token: &str,
+        size: u64,
+        target: UploadTarget<'_>,
+    ) -> Result<Response> {
         self.deliver(|client, forged| {
-            client
-                .post(crate::api::url_for(forged, "upload/drive/v3/files"))
+            let (request, body) = match target {
+                UploadTarget::Create { parent, name } => (
+                    client.post(crate::api::url_for(forged, "upload/drive/v3/files")),
+                    serde_json::json!({"name": name, "parents": [parent]}),
+                ),
+                UploadTarget::Update { file_id } => (
+                    client.patch(crate::api::url_for(
+                        forged,
+                        &format!("upload/drive/v3/files/{file_id}"),
+                    )),
+                    serde_json::json!({}),
+                ),
+            };
+            request
                 .query(&[
                     ("uploadType", "resumable"),
                     ("supportsAllDrives", "true"),
@@ -94,7 +116,7 @@ impl Api {
                 .bearer_auth(token)
                 .header("X-Upload-Content-Type", "application/octet-stream")
                 .header("X-Upload-Content-Length", size)
-                .json(&serde_json::json!({"name": name, "parents": [parent]}))
+                .json(&body)
         })
     }
     /// Refreshes a token rejected with 401; false when the environment fixes it.
@@ -115,12 +137,48 @@ impl Api {
     ) -> Result<File> {
         self.upload_with_token(path, parent, name, &mut String::new(), progress)
     }
+    /// Replaces an existing Drive file's content in-place (preserving its
+    /// `file_id`, parent folders, and sharing permissions) using Drive's
+    /// resumable `PATCH` upload protocol.
+    pub fn update_file_with(
+        &self,
+        file_id: &str,
+        path: &Path,
+        progress: impl FnMut(u64, u64),
+    ) -> Result<File> {
+        ensure!(crate::drive::valid_id(file_id), "invalid file ID");
+        self.resumable_send(
+            path,
+            UploadTarget::Update { file_id },
+            &mut String::new(),
+            progress,
+        )
+    }
     /// `upload_with` with a token shared by every file of a folder upload.
     fn upload_with_token(
         &self,
         path: &Path,
         parent: &str,
         name: Option<&str>,
+        token: &mut String,
+        progress: impl FnMut(u64, u64),
+    ) -> Result<File> {
+        let name = name
+            .or_else(|| path.file_name().and_then(|s| s.to_str()))
+            .context("file name must be UTF-8; use --name")?;
+        ensure!(!name.is_empty(), "file name cannot be empty");
+        ensure!(crate::drive::valid_id(parent), "invalid parent folder ID");
+        self.resumable_send(
+            path,
+            UploadTarget::Create { parent, name },
+            token,
+            progress,
+        )
+    }
+    fn resumable_send(
+        &self,
+        path: &Path,
+        target: UploadTarget<'_>,
         token: &mut String,
         mut progress: impl FnMut(u64, u64),
     ) -> Result<File> {
@@ -130,15 +188,18 @@ impl Api {
         ensure!(metadata.is_file(), "upload expects a regular file");
         let size = metadata.len();
         let modified = metadata.modified()?.duration_since(UNIX_EPOCH)?.as_nanos();
-        let name = name
-            .or_else(|| path.file_name().and_then(|s| s.to_str()))
-            .context("file name must be UTF-8; use --name")?;
-        ensure!(!name.is_empty(), "file name cannot be empty");
-        ensure!(crate::drive::valid_id(parent), "invalid parent folder ID");
         let db = Store::open(&self.db)?;
+        let session_id = match target {
+            UploadTarget::Create { parent, name } => {
+                serde_json::to_string(&(path.to_string_lossy(), parent, name))?
+            }
+            UploadTarget::Update { file_id } => {
+                serde_json::to_string(&("update", path.to_string_lossy(), file_id))?
+            }
+        };
         let key = Store::upload_key(
             self.account.as_deref().unwrap_or_default(),
-            &serde_json::to_string(&(path.to_string_lossy(), parent, name))?,
+            &session_id,
         );
         let saved = db
             .setting(&key)?
@@ -170,9 +231,9 @@ impl Api {
         let session = match session {
             Some(s) => s,
             None => {
-                let mut response = self.upload_session(token, size, name, parent)?;
+                let mut response = self.upload_session(token, size, target)?;
                 if response.status() == StatusCode::UNAUTHORIZED && self.refresh_denied(token)? {
-                    response = self.upload_session(token, size, name, parent)?;
+                    response = self.upload_session(token, size, target)?;
                 }
                 if !response.status().is_success() {
                     return Err(failure(response));

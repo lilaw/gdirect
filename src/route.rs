@@ -53,7 +53,7 @@ pub fn resolve(db: &Store, ip: Option<IpAddr>, sni: Option<String>) -> Result<Di
     }
     let mut routes = scan::usable(db.routes(16)?, &google);
     if routes.is_empty() {
-        scan::run(db, None)?;
+        scan::run_first(db)?;
         routes = scan::usable(db.routes(16)?, &google);
     }
     let identity = |sni: String| (!sni.is_empty()).then_some(sni);
